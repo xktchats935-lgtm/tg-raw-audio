@@ -6,8 +6,8 @@ Is zip me kya hai:
 .github/workflows/build-apk.yml     <- GitHub Actions workflow (build yahin hoga)
 patch/raw_audio_group_vc.diff       <- raw-audio code changes (Telegram repo)
 patch/apply_raw_audio.py            <- uska backup patcher
-patch/tgcalls_gain_limiter.diff     <- +17 dB gain + brickwall limiter (tgcalls submodule)
-patch/apply_gain_limiter.py         <- uska backup patcher
+patch/tgcalls_loudness.diff         <- +32 dB drive + soft saturation (tgcalls submodule)
+patch/apply_loudness.py             <- uska backup patcher
 README.md                           <- yahi file
 ```
 
@@ -15,9 +15,10 @@ Kaam kya karta hai: GitHub ka server DrKLO/Telegram clone karta hai, raw-audio p
 tgcalls me gain + limiter lagata hai, aapka apna api_id/api_hash BuildVars me daalta hai,
 `afat` debug APK build karta hai aur artifact me daal deta hai. PC ki zaroorat nahi.
 
-Loudness chain: mic -> +17 dB constant pre-amp -> brickwall limiter (-1 dBFS) -> Opus -> network.
-Koi compressor nahi, koi adaptive AGC nahi. Quiet passage +17 dB se upar uthta hai, loud passage
-par limiter peak ko -1 dBFS par rok leta hai, isliye distortion minimum aur loudness maximum.
+Loudness chain: mic -> +32 dB drive -> tanh soft saturation (full scale par) -> Opus -> network.
+Saturation memoryless hai: koi attack/release nahi, isliye pumping ya compressor feel nahi hoti.
+Chhota signal ~40x gain paata hai, bada signal full scale par saturate hota hai. Distortion hoti hai -
+ye jaan-boojh ke hai, kyunki had se zyada loudness isi tarah milti hai.
 
 **Zaroori**: aapke apne `api_id` / `api_hash` chahiye, warna login par `API_ID_PUBLISHED_FLOOD`
 aayega. DrKLO ke source me Telegram ka sample `APP_ID 4` hota hai, jo third-party build ke liye
@@ -86,10 +87,9 @@ Package name `org.telegram.messenger.beta` hai, isliye Play Store wala Telegram 
 ## Step 6 - Test
 
 Earphone laga ke group voice chat join karo (echo aayega, EC off hai), doosre account se suno.
-Ab awaaz official Telegram se tez jaani chahiye: quiet bolne par bhi level upar, loud bolne par
-limiter sambhaal leta hai. Gain kam/zyada lage to `apply_gain_limiter.py` aur
-`tgcalls_gain_limiter.diff` me `kPreamp = 7.079f` ki value badlo:
-+14 dB = 5.012, +17 dB = 7.079, +20 dB = 10.0. Fir dobara build.
+Ab awaaz official Telegram se kaafi tez jaani chahiye, distortion ke saath. Drive badalna ho to
+`apply_loudness.py` aur `tgcalls_loudness.diff` dono me `kDrive` ki value badlo:
+40.0f = +32 dB (abhi), 100.0f = +40 dB, 10.0f = +20 dB. Fir dobara build.
 
 ---
 
@@ -109,5 +109,5 @@ limiter sambhaal leta hai. Gain kam/zyada lage to `apply_gain_limiter.py` aur
 |---|---|
 | `jni/voip/org_telegram_messenger_voip_Instance.cpp` | `disableOutgoingAudioProcessing = true` (EC+NS+AGC+highpass off), RNNoise off, Opus 64 kbps |
 | `voip/CallAudioDevice.java` | hardware AEC/NS off, AudioRecord source `UNPROCESSED`/`VOICE_RECOGNITION` |
-| `tgcalls/group/GroupAudioCapturePostProcessor.cpp` | +17 dB pre-amp + frame-lookahead limiter (-1 dBFS), encoder se pehle |
+| `tgcalls/group/GroupAudioCapturePostProcessor.cpp` | +32 dB drive + tanh saturation, encoder se pehle |
 | `BuildVars.java` (workflow se) | aapka apna `APP_ID` / `APP_HASH` |

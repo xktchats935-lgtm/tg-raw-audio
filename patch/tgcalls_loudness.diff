@@ -1,0 +1,97 @@
+diff --git a/tgcalls/group/GroupAudioCapturePostProcessor.cpp b/tgcalls/group/GroupAudioCapturePostProcessor.cpp
+index 04fa085..bfcb80a 100644
+--- a/tgcalls/group/GroupAudioCapturePostProcessor.cpp
++++ b/tgcalls/group/GroupAudioCapturePostProcessor.cpp
+@@ -161,6 +161,9 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
+         }
+     }
+ 
++    // RAW_AUDIO_LOUD: encoder se pehle maximum loudness - memoryless soft saturation
++    applyLoudnessSaturation(buffer->channels()[0], (int)buffer->num_frames());
++
+     if (_externalAudioSamplesMutex && _externalAudioSamples) {
+         _externalAudioSamplesMutex->Lock();
+         if (!_externalAudioSamples->empty()) {
+@@ -186,6 +189,54 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
+     }
+ }
+ 
++void AudioCapturePostProcessor::applyLoudnessSaturation(float *samples, int numSamples) {
++    if (!samples || numSamples <= 0) {
++        return;
++    }
++
++    // +32 dB drive. Isse zyada chahiye to 100.0f (+40 dB) kar do.
++    static const float kDrive = 40.0f;
++
++    float peak = 0.0f;
++    for (int i = 0; i < numSamples; i++) {
++        const float a = std::fabs(samples[i]);
++        if (a > peak) {
++            peak = a;
++        }
++    }
++
++    if (!_gainScaleKnown) {
++        // int16 scale me normal speech ka peak hazaaron me hota hai, unit scale me 1.0 se upar nahi jaata
++        if (peak > 4.0f) {
++            _gainFullScale = 32768.0f;
++            _gainScaleKnown = true;
++        } else if (peak > 0.0f && peak <= 1.0f && ++_gainQuietFrames > 500) {
++            _gainFullScale = 1.0f;
++            _gainScaleKnown = true;
++        }
++        return;
++    }
++
++    // safety: agar baad me pata chale ki signal int16 scale ka hai, turant correct kar do
++    if (_gainFullScale < 100.0f && peak > 4.0f) {
++        _gainFullScale = 32768.0f;
++    }
++
++    if (peak <= 0.0f) {
++        return;
++    }
++
++    const float fullScale = _gainFullScale;
++    const float inv = 1.0f / fullScale;
++
++    for (int i = 0; i < numSamples; i++) {
++        // chhote signal par ~kDrive ka gain, bade signal par full scale par saturate.
++        // tanh memoryless hai: koi attack/release nahi, isliye pumping nahi hoti.
++        float v = std::tanh(samples[i] * inv * kDrive);
++        samples[i] = v * fullScale;
++    }
++}
++
+ std::string AudioCapturePostProcessor::ToString() const {
+     return "CustomPostProcessing";
+ }
+diff --git a/tgcalls/group/GroupAudioCapturePostProcessor.h b/tgcalls/group/GroupAudioCapturePostProcessor.h
+index dee9c39..b40a0b0 100644
+--- a/tgcalls/group/GroupAudioCapturePostProcessor.h
++++ b/tgcalls/group/GroupAudioCapturePostProcessor.h
+@@ -70,6 +70,10 @@ private:
+     std::string ToString() const override;
+     void SetRuntimeSetting(webrtc::AudioProcessing::RuntimeSetting setting) override;
+ 
++    // RAW_AUDIO_LOUD: memoryless soft saturation - poora signal +32 dB drive se tanh me jaata hai.
++    // Koi gain-reduction nahi, isliye pump/compressor feel nahi. Bass aur high dono bache rehte hain.
++    void applyLoudnessSaturation(float *samples, int numSamples);
++
+     std::function<void(GroupLevelValue const &)> _updated;
+     std::shared_ptr<NoiseSuppressionConfiguration> _noiseSuppressionConfiguration;
+ 
+@@ -79,6 +83,12 @@ private:
+     std::vector<float> _frameSamples;
+     int32_t _peakCount = 0;
+     float _peak = 0;
++
++    // RAW_AUDIO_LOUD state. Buffer ka scale (unit vs int16) fork me documented nahi hai,
++    // isliye pehle frames se detect hota hai; detect hone tak audio chhua nahi jaata.
++    bool _gainScaleKnown = false;
++    float _gainFullScale = 1.0f;
++    int _gainQuietFrames = 0;
+     VadHistory _history;
+ 
+     std::vector<float> *_externalAudioSamples = nullptr;

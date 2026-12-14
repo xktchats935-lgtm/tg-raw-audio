@@ -1,55 +1,33 @@
 diff --git a/TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp b/TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp
-index 39bcdd8..d0dc53f 100644
+index 39bcdd8..f2618d9 100644
 --- a/TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp
 +++ b/TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp
-@@ -686,6 +686,12 @@ JNIEXPORT jlong JNICALL Java_org_telegram_messenger_voip_NativeInstance_makeGrou
+@@ -686,6 +686,13 @@ JNIEXPORT jlong JNICALL Java_org_telegram_messenger_voip_NativeInstance_makeGrou
              .e2eEncryptDecrypt = e2eEncryptDecrypt,
              .isConference = (bool) conference,
      };
 +    // RAW_AUDIO: bhejte waqt koi processing nahi - echo cancellation, noise suppression,
-+    // AGC (auto gain control) aur highpass filter sab off. Mic jaisa capture hua waisa jaata hai.
++    // AGC (auto gain control) aur highpass filter sab off. Loudness ka kaam tgcalls ka
++    // saturator karta hai (encoder se pehle), taaki bass aur high dono bache.
 +    descriptor.disableOutgoingAudioProcessing = true;
 +    descriptor.initialEnableNoiseSuppression = false;
-+    // Opus ko thodi jagah do, warna processing hatane ka fayda codec kha jaayega
-+    descriptor.outgoingAudioBitrateKbit = 64;
++    // Clipped signal ke harmonics ko bachane ke liye Opus ko zyada jagah do
++    descriptor.outgoingAudioBitrateKbit = 96;
      // a screencast's audio is the app audio it is handed (addExternalAudioSamples), tgcalls records it itself
      if (!screencast) {
          auto factory = tgvoip::CreateCallAudioDeviceModuleFactory(audioDeviceMode);
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/voip/CallAudioDevice.java b/TMessagesProj/src/main/java/org/telegram/messenger/voip/CallAudioDevice.java
-index 18d2273..bb8c131 100644
+index 18d2273..2ba4eaa 100644
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/voip/CallAudioDevice.java
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/voip/CallAudioDevice.java
-@@ -122,6 +122,18 @@ public final class CallAudioDevice {
-         return context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_AUDIO_LOW_LATENCY);
-     }
- 
-+    // RAW_AUDIO: aisa AudioRecord source jo vendor ke AGC/NS chain se bache; UNPROCESSED sabse saaf hai
-+    private static int rawAudioSource() {
-+        try {
-+            final android.media.AudioManager am = (android.media.AudioManager) ApplicationLoader.applicationContext.getSystemService(Context.AUDIO_SERVICE);
-+            if (am != null && "true".equals(am.getProperty(android.media.AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED))) {
-+                return android.media.MediaRecorder.AudioSource.UNPROCESSED;
-+            }
-+        } catch (Throwable ignore) {
-+        }
-+        return android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION;
-+    }
-+
-     // ---- controls: the Java module of the current call takes them now, a new one at creation
- 
-     public static void setSpeakerMute(boolean mute) {
-@@ -161,10 +173,13 @@ public final class CallAudioDevice {
+@@ -161,7 +161,9 @@ public final class CallAudioDevice {
              return 0;
          }
          try {
 -            final boolean effects = !SharedConfig.disableVoiceAudioEffects;
-+            // RAW_AUDIO: hardware AEC/NS hamesha off
++            // RAW_AUDIO: hardware AEC/NS off. AudioRecord source default (VOICE_COMMUNICATION)
++            // hi rakha hai - wahi poora band aur mic gain deta hai, warna awaaz patli/dabi lagti hai.
 +            final boolean effects = false;
              final JavaAudioDeviceModule module = JavaAudioDeviceModule.builder(ApplicationLoader.applicationContext)
                  .setUseHardwareAcousticEchoCanceler(effects && JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported())
                  .setUseHardwareNoiseSuppressor(effects && JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported())
-+                // RAW_AUDIO: VOICE_COMMUNICATION ki jagah raw source, taaki vendor ka AGC chain na chale
-+                .setAudioSource(rawAudioSource())
-                 .setAudioAttributes(new AudioAttributes.Builder()
-                     .setUsage(playoutUsage)
-                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
