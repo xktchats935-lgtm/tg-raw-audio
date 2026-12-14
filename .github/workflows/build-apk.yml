@@ -1,0 +1,120 @@
+name: Build raw-audio Telegram APK
+
+# Ye workflow: DrKLO/Telegram clone karta hai, raw-audio patch lagata hai,
+# afat debug APK build karta hai aur artifact me daal deta hai.
+# PC ki zaroorat nahi - sab GitHub ke server par chalta hai.
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Kis phone ke liye build karna hai (zyadatar phones arm64-v8a)"
+        required: false
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+          - all
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: 1. Disk space khaali karo
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/system-images \
+                      /opt/ghc /usr/local/share/boost /usr/share/swift \
+                      /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: 2. Apna repo checkout (patch files ke liye)
+        uses: actions/checkout@v4
+        with:
+          path: build-src
+
+      - name: 3. Telegram clone (submodules ke saath)
+        uses: actions/checkout@v4
+        with:
+          repository: DrKLO/Telegram
+          path: tg
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 4. Raw-audio patch lagao
+        working-directory: tg
+        run: |
+          PATCH="$GITHUB_WORKSPACE/build-src/patch/raw_audio_group_vc.diff"
+          if git apply -v "$PATCH"; then
+            echo "patch applied with git apply"
+          else
+            echo "git apply fail hua, python patcher se try kar rahe hain"
+            python3 "$GITHUB_WORKSPACE/build-src/patch/apply_raw_audio.py" .
+          fi
+          echo "--- verify ---"
+          git diff --stat
+          grep -q "disableOutgoingAudioProcessing = true" TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp
+          grep -q "setAudioSource(rawAudioSource())" TMessagesProj/src/main/java/org/telegram/messenger/voip/CallAudioDevice.java
+          echo "patch verified"
+
+      - name: 5. ABI set karo (build fast rakhne ke liye)
+        working-directory: tg
+        env:
+          ABI: ${{ github.event.inputs.abi || 'arm64-v8a' }}
+        run: |
+          python3 - "$ABI" <<'PY'
+          import sys
+          abi = sys.argv[1]
+          old = 'abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"'
+          new = old if abi == "all" else 'abiFilters "%s"' % abi
+          p = "TMessagesProj_App/build.gradle"
+          s = open(p).read()
+          n = s.count(old)
+          s = s.replace(old, new)
+          open(p, "w").write(s)
+          print("abiFilters replaced %d times -> %s" % (n, new))
+          PY
+
+      - name: 6. JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 7. NDK + CMake install
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > tg/local.properties
+          ls "$ANDROID_SDK_ROOT/ndk"
+
+      - name: 8. APK build
+        working-directory: tg
+        run: |
+          chmod +x ./gradlew
+          ./gradlew TMessagesProj_App:assembleAfatDebug \
+            --no-daemon --console=plain --stacktrace
+          find . -name "*.apk" -path "*outputs*" -exec ls -lh {} \;
+
+      - name: 9. APK artifact upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-raw-audio-afat-debug
+          path: tg/TMessagesProj_App/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 10. Disk report
+        if: always()
+        run: df -h /
