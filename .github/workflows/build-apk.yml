@@ -1,7 +1,7 @@
 name: Build raw-audio Telegram APK
 
 # Ye workflow: DrKLO/Telegram clone karta hai, raw-audio patch lagata hai,
-# afat debug APK build karta hai aur artifact me daal deta hai.
+# aapka apna api_id/api_hash BuildVars me daalta hai, afat debug APK build karta hai.
 # PC ki zaroorat nahi - sab GitHub ke server par chalta hai.
 
 on:
@@ -85,13 +85,42 @@ jobs:
           print("abiFilters replaced %d times -> %s" % (n, new))
           PY
 
-      - name: 6. JDK 17
+      # Ye step API_ID_PUBLISHED_FLOOD ka ilaaj hai: Telegram ka sample api_id
+      # (APP_ID 4) third-party build ke liye block hai, apna api_id chahiye.
+      - name: 6. Apna api_id / api_hash daalo
+        working-directory: tg
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ]; then
+            echo "::error::TG_API_ID / TG_API_HASH secrets nahi mile. Repo -> Settings -> Secrets and variables -> Actions me add karo."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, re, sys
+          p = "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
+          s = open(p).read()
+          api_id = os.environ["TG_API_ID"].strip()
+          api_hash = os.environ["TG_API_HASH"].strip()
+          if not api_id.isdigit():
+              sys.exit("TG_API_ID number hona chahiye, mila: %r" % api_id)
+          s2 = re.sub(r'(public static int APP_ID = )\d+', r'\g<1>' + api_id, s)
+          s2 = re.sub(r'(public static String APP_HASH = ")[^"]*(")', r'\g<1>' + api_hash + r'\g<2>', s2)
+          if s2 == s:
+              sys.exit("BuildVars.java me APP_ID/APP_HASH nahi mila - upstream badal gaya")
+          open(p, "w").write(s2)
+          print("APP_ID set, APP_HASH length =", len(api_hash))
+          PY
+          grep -n "public static int APP_ID\|public static String APP_HASH" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java | head -2
+
+      - name: 7. JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: 7. NDK + CMake install
+      - name: 8. NDK + CMake install
         run: |
           yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
@@ -99,7 +128,7 @@ jobs:
           echo "sdk.dir=$ANDROID_SDK_ROOT" > tg/local.properties
           ls "$ANDROID_SDK_ROOT/ndk"
 
-      - name: 8. APK build
+      - name: 9. APK build
         working-directory: tg
         run: |
           chmod +x ./gradlew
@@ -107,7 +136,7 @@ jobs:
             --no-daemon --console=plain --stacktrace
           find . -name "*.apk" -path "*outputs*" -exec ls -lh {} \;
 
-      - name: 9. APK artifact upload
+      - name: 10. APK artifact upload
         uses: actions/upload-artifact@v4
         with:
           name: telegram-raw-audio-afat-debug
@@ -115,6 +144,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: 10. Disk report
+      - name: 11. Disk report
         if: always()
         run: df -h /
