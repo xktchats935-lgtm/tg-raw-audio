@@ -67,6 +67,24 @@ jobs:
           grep -q "setAudioSource(rawAudioSource())" TMessagesProj/src/main/java/org/telegram/messenger/voip/CallAudioDevice.java
           echo "patch verified"
 
+      # tgcalls submodule me gain + brickwall limiter (encoder se pehle, capture path me)
+      - name: 4b. Gain + limiter patch (tgcalls)
+        working-directory: tg/TMessagesProj/jni/tgcalls
+        run: |
+          PATCH="$GITHUB_WORKSPACE/build-src/patch/tgcalls_gain_limiter.diff"
+          if git apply -v "$PATCH"; then
+            echo "tgcalls patch applied with git apply"
+          else
+            echo "git apply fail hua, python patcher se try kar rahe hain"
+            python3 "$GITHUB_WORKSPACE/build-src/patch/apply_gain_limiter.py" .
+          fi
+          echo "--- verify ---"
+          git diff --stat
+          grep -qF "applyGainAndLimit(buffer->channels()[0]" tgcalls/group/GroupAudioCapturePostProcessor.cpp
+          grep -qF "kPreamp = 7.079f" tgcalls/group/GroupAudioCapturePostProcessor.cpp
+          grep -qF "void applyGainAndLimit(float *samples, int numSamples);" tgcalls/group/GroupAudioCapturePostProcessor.h
+          echo "gain + limiter verified"
+
       - name: 5. ABI set karo (build fast rakhne ke liye)
         working-directory: tg
         env:
