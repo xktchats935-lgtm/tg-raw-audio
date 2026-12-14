@@ -16,6 +16,9 @@ tgcalls me gain + limiter lagata hai, aapka apna api_id/api_hash BuildVars me da
 `afat` debug APK build karta hai aur artifact me daal deta hai. PC ki zaroorat nahi.
 
 Loudness chain: mic -> +32 dB drive -> tanh soft saturation (full scale par) -> Opus -> network.
+WebRTC APM ke saare modules explicitly off hain (echo canceller, noise suppression, highpass,
+AGC1, AGC2, transient suppression) - kyunki `audioOptions` sirf AGC1/NS/EC control karta hai,
+AGC2 aur transient suppression alag modules hain jo loud signal ko wapas neeche khinch sakte the.
 Saturation memoryless hai: koi attack/release nahi, isliye pumping ya compressor feel nahi hoti.
 Chhota signal ~40x gain paata hai, bada signal full scale par saturate hota hai. Distortion hoti hai -
 ye jaan-boojh ke hai, kyunki had se zyada loudness isi tarah milti hai.
@@ -110,4 +113,5 @@ Ab awaaz official Telegram se kaafi tez jaani chahiye, distortion ke saath. Driv
 | `jni/voip/org_telegram_messenger_voip_Instance.cpp` | `disableOutgoingAudioProcessing = true` (EC+NS+AGC+highpass off), RNNoise off, Opus 64 kbps |
 | `voip/CallAudioDevice.java` | hardware AEC/NS off, AudioRecord source `UNPROCESSED`/`VOICE_RECOGNITION` |
 | `tgcalls/group/GroupAudioCapturePostProcessor.cpp` | +32 dB drive + tanh saturation, encoder se pehle |
+| `tgcalls/group/GroupInstanceCustomImpl.cpp` | APM ke saare modules (AGC1, AGC2, NS, EC, highpass, transient) explicitly off |
 | `BuildVars.java` (workflow se) | aapka apna `APP_ID` / `APP_HASH` |

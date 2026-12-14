@@ -95,3 +95,30 @@ index dee9c39..b40a0b0 100644
      VadHistory _history;
  
      std::vector<float> *_externalAudioSamples = nullptr;
+diff --git a/tgcalls/group/GroupInstanceCustomImpl.cpp b/tgcalls/group/GroupInstanceCustomImpl.cpp
+index f179ff7..c52e776 100644
+--- a/tgcalls/group/GroupInstanceCustomImpl.cpp
++++ b/tgcalls/group/GroupInstanceCustomImpl.cpp
+@@ -1326,7 +1326,21 @@ public:
+ 
+             builder.SetEchoDetector(webrtc::make_ref_counted<CustomEchoDetector>());
+ 
+-            peerConnectionFactoryDeps.audio_processing_builder = webrtc::CustomAudioProcessing(builder.Build(_webrtcEnvironment));
++            // RAW_AUDIO_LOUD: APM ke saare modules explicitly band. audioOptions sirf AGC1/NS/EC
++            // control karta hai; GainController2 (AGC2) aur transient suppression alag hote hain
++            // aur loud signal ko wapas neeche khinch sakte hain.
++            auto apm = builder.Build(_webrtcEnvironment);
++            if (apm) {
++                webrtc::AudioProcessing::Config apmConfig;
++                apmConfig.echo_canceller.enabled = false;
++                apmConfig.noise_suppression.enabled = false;
++                apmConfig.high_pass_filter.enabled = false;
++                apmConfig.gain_controller1.enabled = false;
++                apmConfig.gain_controller2.enabled = false;
++                apmConfig.transient_suppression.enabled = false;
++                apm->ApplyConfig(apmConfig);
++            }
++            peerConnectionFactoryDeps.audio_processing_builder = webrtc::CustomAudioProcessing(std::move(apm));
+         }
+ #endif
+ 

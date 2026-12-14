@@ -38,6 +38,25 @@ C_PATCHED_1 = """    // RAW_AUDIO_LOUD: encoder se pehle maximum loudness - memo
 
 """ + C_ANCHOR_1
 
+# --- APM ke saare modules band (AGC2/transient suppression alag se control hote hain) ---
+GROUP = "tgcalls/group/GroupInstanceCustomImpl.cpp"
+G_ANCHOR = "            peerConnectionFactoryDeps.audio_processing_builder = webrtc::CustomAudioProcessing(builder.Build(_webrtcEnvironment));"
+G_PATCHED = """            // RAW_AUDIO_LOUD: APM ke saare modules explicitly band. audioOptions sirf AGC1/NS/EC
+            // control karta hai; GainController2 (AGC2) aur transient suppression alag hote hain
+            // aur loud signal ko wapas neeche khinch sakte hain.
+            auto apm = builder.Build(_webrtcEnvironment);
+            if (apm) {
+                webrtc::AudioProcessing::Config apmConfig;
+                apmConfig.echo_canceller.enabled = false;
+                apmConfig.noise_suppression.enabled = false;
+                apmConfig.high_pass_filter.enabled = false;
+                apmConfig.gain_controller1.enabled = false;
+                apmConfig.gain_controller2.enabled = false;
+                apmConfig.transient_suppression.enabled = false;
+                apm->ApplyConfig(apmConfig);
+            }
+            peerConnectionFactoryDeps.audio_processing_builder = webrtc::CustomAudioProcessing(std::move(apm));"""
+
 C_ANCHOR_2 = "std::string AudioCapturePostProcessor::ToString() const {"
 C_PATCHED_2 = """void AudioCapturePostProcessor::applyLoudnessSaturation(float *samples, int numSamples) {
     if (!samples || numSamples <= 0) {
@@ -112,11 +131,16 @@ def main():
         if not os.path.isfile(p):
             sys.exit("not found: %s (tgcalls path galat hai?)" % p)
 
+    g = os.path.join(repo, GROUP)
+    if not os.path.isfile(g):
+        sys.exit("not found: %s" % g)
+
     print("patching tgcalls loudness saturation:")
     patch(h, H_ANCHOR_1, H_PATCHED_1, "header: method decl", "applyLoudnessSaturation")
     patch(h, H_ANCHOR_2, H_PATCHED_2, "header: state members", "_gainScaleKnown")
     patch(c, C_ANCHOR_1, C_PATCHED_1, "cpp: call in Process()", "RAW_AUDIO_LOUD")
     patch(c, C_ANCHOR_2, C_PATCHED_2, "cpp: applyLoudnessSaturation()", "void AudioCapturePostProcessor::applyLoudnessSaturation")
+    patch(g, G_ANCHOR, G_PATCHED, "APM: saare modules off", "apmConfig.gain_controller2.enabled = false")
     print("done.")
 
 

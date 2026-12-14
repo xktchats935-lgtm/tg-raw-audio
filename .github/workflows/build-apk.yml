@@ -83,6 +83,7 @@ jobs:
           grep -qF "applyLoudnessSaturation(buffer->channels()[0]" tgcalls/group/GroupAudioCapturePostProcessor.cpp
           grep -qF "kDrive = 40.0f" tgcalls/group/GroupAudioCapturePostProcessor.cpp
           grep -qF "void applyLoudnessSaturation(float *samples, int numSamples);" tgcalls/group/GroupAudioCapturePostProcessor.h
+          grep -qF "apmConfig.gain_controller2.enabled = false;" tgcalls/group/GroupInstanceCustomImpl.cpp
           echo "loudness saturation verified"
 
       - name: 5. ABI set karo (build fast rakhne ke liye)
