@@ -86,6 +86,16 @@ jobs:
           grep -qF "apmConfig.gain_controller2.enabled = false;" tgcalls/group/GroupInstanceCustomImpl.cpp
           echo "loudness saturation verified"
 
+      - name: 4c. Recording patch (stage 1)
+        working-directory: tg
+        run: |
+          python3 "$GITHUB_WORKSPACE/build-src/patch/stage1_recorder.py" .
+          test -f TMessagesProj/src/main/java/org/telegram/messenger/voip/CallLoudRecorder.java
+          grep -qF "CallLoudRecorder.feedMic" TMessagesProj/src/main/java/org/telegram/messenger/voip/CallAudioDevice.java
+          grep -qF "RAW_REC" TMessagesProj/src/main/java/org/telegram/messenger/ChatObject.java
+          grep -qF "feedPlayout" TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp
+          echo "recording patch verified"
+
       - name: 5. ABI set karo (build fast rakhne ke liye)
         working-directory: tg
         env:

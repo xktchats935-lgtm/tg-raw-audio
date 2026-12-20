@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""
+STAGE 1: group call ki local recording - mic 100% + baaki sab 25%, Saved Messages me.
+
+Chalane ka tarika:  python3 stage1_recorder.py /path/to/telegram-repo
+Idempotent hai: dobara chalane se kuch kharab nahi hota.
+"""
+
+import os
+import sys
+
+JAVA_NEW = "TMessagesProj/src/main/java/org/telegram/messenger/voip/CallLoudRecorder.java"
+CHATOBJECT = "TMessagesProj/src/main/java/org/telegram/messenger/ChatObject.java"
+AUDIODEV = "TMessagesProj/src/main/java/org/telegram/messenger/voip/CallAudioDevice.java"
+JNI = "TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp"
+
+JAVA_SOURCE = r'''package org.telegram.messenger.voip;
+
+import org.telegram.messenger.AccountInstance;
+import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.FileLog;
+import org.telegram.messenger.SendMessagesHelper;
+import org.telegram.messenger.UserConfig;
+
+import java.io.File;
+import java.io.RandomAccessFile;
+
+/**
+ * RAW_REC (stage 1): group call ki local recording.
+ * Mic 100% + baaki participants 25% mix, 48 kHz mono WAV, phir Saved Messages me.
+ */
+public final class CallLoudRecorder {
+
+    private static final int RATE = 48000;
+    private static final int FRAME = 480;
+    private static final float PLAYBACK_GAIN = 0.25f;
+    private static final int ACCUM = FRAME * 40;
+
+    private static volatile CallLoudRecorder instance;
+
+    public static synchronized void start(int account, long chatId, String title, String performer) {
+        stop();
+        try {
+            CallLoudRecorder r = new CallLoudRecorder(account, title, performer);
+            if (r.init()) {
+                instance = r;
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    public static synchronized void stop() {
+        final CallLoudRecorder r = instance;
+        instance = null;
+        if (r != null) {
+            r.finish();
+        }
+    }
+
+    public static boolean isRecording() {
+        return instance != null;
+    }
+
+    public static void feedMic(byte[] data, int sampleRate, int channels) {
+        final CallLoudRecorder r = instance;
+        if (r != null) {
+            r.pushMic(data, sampleRate, channels);
+        }
+    }
+
+    public static void feedPlayout(byte[] data, int sampleRate, int channels) {
+        final CallLoudRecorder r = instance;
+        if (r != null) {
+            r.pushPlayout(data, sampleRate, channels);
+        }
+    }
+
+    private final int account;
+    private final String title;
+    private final String performer;
+    private final String path;
+
+    private final short[] micAcc = new short[ACCUM];
+    private final short[] pbAcc = new short[ACCUM];
+    private int micLen;
+    private int pbLen;
+
+    private RandomAccessFile raf;
+    private long dataBytes;
+    private boolean finished;
+
+    private CallLoudRecorder(int account, String title, String performer) {
+        this.account = account;
+        this.title = title;
+        this.performer = performer;
+        this.path = new File(ApplicationLoader.applicationContext.getCacheDir(),
+                "loudrec_" + System.currentTimeMillis() + ".wav").getAbsolutePath();
+    }
+
+    private boolean init() {
+        try {
+            raf = new RandomAccessFile(path, "rw");
+            raf.setLength(0);
+            raf.write(new byte[44]);
+            dataBytes = 0;
+            return true;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            release();
+            return false;
+        }
+    }
+
+    private synchronized void pushMic(byte[] data, int sampleRate, int channels) {
+        if (finished || data == null || sampleRate != RATE || channels <= 0) {
+            return;
+        }
+        micLen = append(micAcc, micLen, data, channels);
+        encodeReady();
+    }
+
+    private synchronized void pushPlayout(byte[] data, int sampleRate, int channels) {
+        if (finished || data == null || sampleRate != RATE || channels <= 0) {
+            return;
+        }
+        pbLen = append(pbAcc, pbLen, data, channels);
+        if (pbLen > ACCUM - FRAME * 4) {
+            pbLen = 0;
+        }
+    }
+
+    private static int append(short[] dst, int len, byte[] src, int channels) {
+        int frames = src.length / (2 * channels);
+        final int space = dst.length - len;
+        if (frames > space) {
+            frames = space;
+        }
+        for (int i = 0; i < frames; i++) {
+            int sum = 0;
+            for (int c = 0; c < channels; c++) {
+                final int idx = (i * channels + c) * 2;
+                sum += (short) (((src[idx + 1] & 0xff) << 8) | (src[idx] & 0xff));
+            }
+            dst[len + i] = (short) (sum / channels);
+        }
+        return len + frames;
+    }
+
+    private void encodeReady() {
+        while (micLen >= FRAME && !finished) {
+            final byte[] pcm = new byte[FRAME * 2];
+            for (int i = 0; i < FRAME; i++) {
+                final int mic = micAcc[i];
+                final int pb = i < pbLen ? pbAcc[i] : 0;
+                int mixed = mic + (int) (pb * PLAYBACK_GAIN);
+                if (mixed > 32767) {
+                    mixed = 32767;
+                } else if (mixed < -32768) {
+                    mixed = -32768;
+                }
+                pcm[i * 2] = (byte) (mixed & 0xff);
+                pcm[i * 2 + 1] = (byte) ((mixed >> 8) & 0xff);
+            }
+            System.arraycopy(micAcc, FRAME, micAcc, 0, micLen - FRAME);
+            micLen -= FRAME;
+            if (pbLen > FRAME) {
+                System.arraycopy(pbAcc, FRAME, pbAcc, 0, pbLen - FRAME);
+                pbLen -= FRAME;
+            } else {
+                pbLen = 0;
+            }
+            try {
+                raf.write(pcm);
+                dataBytes += pcm.length;
+            } catch (Throwable e) {
+                FileLog.e(e);
+                finished = true;
+            }
+        }
+    }
+
+    private void finish() {
+        finished = true;
+        try {
+            if (raf != null) {
+                final int dataLen = (int) Math.min(dataBytes, Integer.MAX_VALUE - 64);
+                final byte[] h = new byte[44];
+                h[0] = 'R'; h[1] = 'I'; h[2] = 'F'; h[3] = 'F';
+                putInt(h, 4, 36 + dataLen);
+                h[8] = 'W'; h[9] = 'A'; h[10] = 'V'; h[11] = 'E';
+                h[12] = 'f'; h[13] = 'm'; h[14] = 't'; h[15] = ' ';
+                putInt(h, 16, 16);
+                putShort(h, 20, 1);
+                putShort(h, 22, 1);
+                putInt(h, 24, RATE);
+                putInt(h, 28, RATE * 2);
+                putShort(h, 32, 2);
+                putShort(h, 34, 16);
+                h[36] = 'd'; h[37] = 'a'; h[38] = 't'; h[39] = 'a';
+                putInt(h, 40, dataLen);
+                raf.seek(0);
+                raf.write(h);
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        release();
+
+        final File f = new File(path);
+        if (f.length() < 2000) {
+            f.delete();
+            return;
+        }
+        final int acc = account;
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                SendMessagesHelper.prepareSendingDocument(
+                        AccountInstance.getInstance(acc),
+                        f.getAbsolutePath(), f.getAbsolutePath(),
+                        null, null, "audio/wav",
+                        UserConfig.getInstance(acc).getClientUserId(),
+                        null, null, null, null, null, true, 0, null, null, false);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
+    private static void putInt(byte[] b, int off, int v) {
+        b[off] = (byte) (v & 0xff);
+        b[off + 1] = (byte) ((v >> 8) & 0xff);
+        b[off + 2] = (byte) ((v >> 16) & 0xff);
+        b[off + 3] = (byte) ((v >> 24) & 0xff);
+    }
+
+    private static void putShort(byte[] b, int off, int v) {
+        b[off] = (byte) (v & 0xff);
+        b[off + 1] = (byte) ((v >> 8) & 0xff);
+    }
+
+    private void release() {
+        try {
+            if (raf != null) {
+                raf.close();
+            }
+        } catch (Throwable ignore) {
+        }
+        raf = null;
+    }
+}
+'''
+
+CHAT_IMPORT_ANCHOR = "import org.telegram.messenger.voip.Instance;"
+CHAT_IMPORT_PATCHED = "import org.telegram.messenger.voip.CallLoudRecorder;\nimport org.telegram.messenger.voip.Instance;"
+
+CHAT_ANCHOR = """            recording = !recording;
+            TL_phone.toggleGroupCallRecord req = new TL_phone.toggleGroupCallRecord();"""
+CHAT_PATCHED = """            recording = !recording;
+            // RAW_REC: asli recording ke saath local mix recording bhi chalu/band
+            if (recording) {
+                TLRPC.Chat recChat = currentAccount.getMessagesController().getChat(chatId);
+                CallLoudRecorder.start(currentAccount.getAccountNumber(), chatId, title, recChat != null ? recChat.title : "");
+            } else {
+                CallLoudRecorder.stop();
+            }
+            TL_phone.toggleGroupCallRecord req = new TL_phone.toggleGroupCallRecord();"""
+
+MIC_ANCHOR = """                .setSamplesReadyCallback(samples -> {
+                    final SamplesCallback callback = samplesCallback;
+                    if (callback != null) {
+                        callback.onSamples(samples.getData(), samples.getSampleRate(), samples.getChannelCount());
+                    }
+                })"""
+MIC_PATCHED = """                .setSamplesReadyCallback(samples -> {
+                    final SamplesCallback callback = samplesCallback;
+                    if (callback != null) {
+                        callback.onSamples(samples.getData(), samples.getSampleRate(), samples.getChannelCount());
+                    }
+                    // RAW_REC: mic track recording me
+                    CallLoudRecorder.feedMic(samples.getData(), samples.getSampleRate(), samples.getChannelCount());
+                })"""
+
+JNI_ANCHOR = """        descriptor.onPlayoutFrame = [broadcastAudio](int16_t *samples, size_t frames, size_t channels, uint32_t sampleRate) {
+            broadcastAudio->render(samples, frames, channels, sampleRate);
+        };"""
+JNI_PATCHED = """        descriptor.onPlayoutFrame = [broadcastAudio](int16_t *samples, size_t frames, size_t channels, uint32_t sampleRate) {
+            broadcastAudio->render(samples, frames, channels, sampleRate);
+            // RAW_REC: playout (baaki sab participants) recording me
+            tgvoip::jni::DoWithJNI([samples, frames, channels, sampleRate](JNIEnv *env) {
+                static jclass recorderClass = nullptr;
+                static jmethodID feedMethod = nullptr;
+                if (!recorderClass) {
+                    jclass local = env->FindClass("org/telegram/messenger/voip/CallLoudRecorder");
+                    if (local) {
+                        recorderClass = (jclass) env->NewGlobalRef(local);
+                        env->DeleteLocalRef(local);
+                        feedMethod = env->GetStaticMethodID(recorderClass, "feedPlayout", "([BII)V");
+                    }
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                    }
+                }
+                if (!recorderClass || !feedMethod) {
+                    return;
+                }
+                const jint count = (jint) (frames * channels);
+                jbyteArray arr = env->NewByteArray(count * 2);
+                if (!arr) {
+                    return;
+                }
+                env->SetByteArrayRegion(arr, 0, count * 2, reinterpret_cast<const jbyte *>(samples));
+                env->CallStaticVoidMethod(recorderClass, feedMethod, arr, (jint) sampleRate, (jint) channels);
+                env->DeleteLocalRef(arr);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                }
+            });
+        };"""
+
+
+def edit(path, anchor, patched, label, marker):
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if marker in text:
+        print("  [skip] %s" % label)
+        return
+    n = text.count(anchor)
+    if n != 1:
+        sys.exit("  [FAIL] %s: anchor %d baar mila (1 chahiye)" % (label, n))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text.replace(anchor, patched))
+    print("  [ok]   %s" % label)
+
+
+def main():
+    repo = sys.argv[1] if len(sys.argv) > 1 else "."
+    java = os.path.join(repo, JAVA_NEW)
+    if not os.path.isdir(os.path.dirname(java)):
+        sys.exit("path galat hai: %s" % java)
+
+    print("stage 1 recording patch:")
+    if os.path.isfile(java):
+        print("  [skip] CallLoudRecorder.java")
+    else:
+        with open(java, "w", encoding="utf-8") as f:
+            f.write(JAVA_SOURCE)
+        print("  [ok]   CallLoudRecorder.java (nayi file)")
+
+    edit(os.path.join(repo, CHATOBJECT), CHAT_IMPORT_ANCHOR, CHAT_IMPORT_PATCHED,
+         "ChatObject: import", "voip.CallLoudRecorder;")
+    edit(os.path.join(repo, CHATOBJECT), CHAT_ANCHOR, CHAT_PATCHED,
+         "ChatObject: toggleRecord hook", "RAW_REC:")
+    edit(os.path.join(repo, AUDIODEV), MIC_ANCHOR, MIC_PATCHED,
+         "CallAudioDevice: mic feed", "CallLoudRecorder.feedMic")
+    edit(os.path.join(repo, JNI), JNI_ANCHOR, JNI_PATCHED,
+         "JNI: playout feed", "CallLoudRecorder\"")
+    print("done.")
+
+
+if __name__ == "__main__":
+    main()
