@@ -23,12 +23,19 @@ import org.telegram.messenger.FileLog;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /**
- * RAW_REC (stage 1): group call ki local recording.
- * Mic 100% + baaki participants 25% mix, 48 kHz mono WAV, phir Saved Messages me.
+ * RAW_REC (stage 2): group call ki local recording.
+ * Mic 100% + baaki participants 25% mix, 48 kHz mono WAV jisme RIFF INFO tags
+ * (INAM = title, IART = group name) hote hain - isliye Telegram me audio bubble
+ * banti hai, title aur performer ke saath.
  */
 public final class CallLoudRecorder {
 
@@ -89,24 +96,71 @@ public final class CallLoudRecorder {
 
     private RandomAccessFile raf;
     private long dataBytes;
+    private int dataSizeOffset;
+    private int headerSize;
     private boolean finished;
 
     private CallLoudRecorder(int account, String title, String performer) {
         this.account = account;
-        this.title = title;
-        this.performer = performer;
+        this.title = (title == null || title.trim().length() == 0)
+                ? "Recording " + new SimpleDateFormat("dd.MM.yyyy, HH:mm", Locale.US).format(new Date())
+                : title.trim();
+        this.performer = performer == null ? "" : performer;
         File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
         if (dir == null) {
             dir = ApplicationLoader.applicationContext.getCacheDir();
         }
-        this.path = new File(dir, "loudrec_" + System.currentTimeMillis() + ".wav").getAbsolutePath();
+        this.path = new File(dir, safeName(this.title) + ".wav").getAbsolutePath();
+    }
+
+    private static String safeName(String s) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length() && sb.length() < 40; i++) {
+            final char c = s.charAt(i);
+            sb.append("\\/:*?\"<>|".indexOf(c) >= 0 ? '_' : c);
+        }
+        final String out = sb.toString().trim();
+        return out.length() == 0 ? "recording" : out;
     }
 
     private boolean init() {
         try {
             raf = new RandomAccessFile(path, "rw");
             raf.setLength(0);
-            raf.write(new byte[44]);
+
+            final ByteArrayOutputStream h = new ByteArrayOutputStream();
+            ascii(h, "RIFF");
+            int32(h, 0); // size baad me patch hota hai
+            ascii(h, "WAVE");
+
+            ascii(h, "fmt ");
+            int32(h, 16);
+            int16(h, 1);            // PCM
+            int16(h, 1);            // mono
+            int32(h, RATE);
+            int32(h, RATE * 2);
+            int16(h, 2);
+            int16(h, 16);
+
+            final ByteArrayOutputStream info = new ByteArrayOutputStream();
+            ascii(info, "INFO");
+            infoText(info, "INAM", title);
+            infoText(info, "IART", performer);
+            final byte[] infoBytes = info.toByteArray();
+            ascii(h, "LIST");
+            int32(h, infoBytes.length);
+            h.write(infoBytes, 0, infoBytes.length);
+            if ((infoBytes.length & 1) == 1) {
+                h.write(0);
+            }
+
+            ascii(h, "data");
+            dataSizeOffset = h.size();
+            int32(h, 0);
+
+            final byte[] header = h.toByteArray();
+            headerSize = header.length;
+            raf.write(header);
             dataBytes = 0;
             return true;
         } catch (Throwable e) {
@@ -188,23 +242,11 @@ public final class CallLoudRecorder {
         finished = true;
         try {
             if (raf != null) {
-                final int dataLen = (int) Math.min(dataBytes, Integer.MAX_VALUE - 64);
-                final byte[] h = new byte[44];
-                h[0] = 'R'; h[1] = 'I'; h[2] = 'F'; h[3] = 'F';
-                putInt(h, 4, 36 + dataLen);
-                h[8] = 'W'; h[9] = 'A'; h[10] = 'V'; h[11] = 'E';
-                h[12] = 'f'; h[13] = 'm'; h[14] = 't'; h[15] = ' ';
-                putInt(h, 16, 16);
-                putShort(h, 20, 1);
-                putShort(h, 22, 1);
-                putInt(h, 24, RATE);
-                putInt(h, 28, RATE * 2);
-                putShort(h, 32, 2);
-                putShort(h, 34, 16);
-                h[36] = 'd'; h[37] = 'a'; h[38] = 't'; h[39] = 'a';
-                putInt(h, 40, dataLen);
-                raf.seek(0);
-                raf.write(h);
+                final int dataLen = (int) Math.min(dataBytes, Integer.MAX_VALUE - 1024);
+                raf.seek(4);
+                int32(raf, headerSize + dataLen - 8);
+                raf.seek(dataSizeOffset);
+                int32(raf, dataLen);
             }
         } catch (Throwable e) {
             FileLog.e(e);
@@ -231,16 +273,39 @@ public final class CallLoudRecorder {
         });
     }
 
-    private static void putInt(byte[] b, int off, int v) {
-        b[off] = (byte) (v & 0xff);
-        b[off + 1] = (byte) ((v >> 8) & 0xff);
-        b[off + 2] = (byte) ((v >> 16) & 0xff);
-        b[off + 3] = (byte) ((v >> 24) & 0xff);
+    private static void ascii(ByteArrayOutputStream out, String s) {
+        final byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        out.write(b, 0, b.length);
     }
 
-    private static void putShort(byte[] b, int off, int v) {
-        b[off] = (byte) (v & 0xff);
-        b[off + 1] = (byte) ((v >> 8) & 0xff);
+    private static void int32(ByteArrayOutputStream out, int v) {
+        out.write(v & 0xff);
+        out.write((v >> 8) & 0xff);
+        out.write((v >> 16) & 0xff);
+        out.write((v >> 24) & 0xff);
+    }
+
+    private static void int16(ByteArrayOutputStream out, int v) {
+        out.write(v & 0xff);
+        out.write((v >> 8) & 0xff);
+    }
+
+    private static void int32(RandomAccessFile f, int v) throws Exception {
+        f.write(v & 0xff);
+        f.write((v >> 8) & 0xff);
+        f.write((v >> 16) & 0xff);
+        f.write((v >> 24) & 0xff);
+    }
+
+    private static void infoText(ByteArrayOutputStream out, String id, String value) {
+        final byte[] b = value.getBytes(StandardCharsets.UTF_8);
+        ascii(out, id);
+        int32(out, b.length + 1);
+        out.write(b, 0, b.length);
+        out.write(0);
+        if (((b.length + 1) & 1) == 1) {
+            out.write(0);
+        }
     }
 
     private void release() {
@@ -264,7 +329,7 @@ CHAT_PATCHED = """            recording = !recording;
             // RAW_REC: asli recording ke saath local mix recording bhi chalu/band
             if (recording) {
                 TLRPC.Chat recChat = currentAccount.getMessagesController().getChat(chatId);
-                CallLoudRecorder.start(currentAccount.getCurrentAccount(), chatId, title, recChat != null ? recChat.title : "");
+                CallLoudRecorder.start(currentAccount.getAccountNumber(), chatId, title, recChat != null ? recChat.title : "");
             } else {
                 CallLoudRecorder.stop();
             }
