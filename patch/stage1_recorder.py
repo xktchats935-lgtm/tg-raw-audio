@@ -95,8 +95,11 @@ public final class CallLoudRecorder {
         this.account = account;
         this.title = title;
         this.performer = performer;
-        this.path = new File(ApplicationLoader.applicationContext.getCacheDir(),
-                "loudrec_" + System.currentTimeMillis() + ".wav").getAbsolutePath();
+        File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+        if (dir == null) {
+            dir = ApplicationLoader.applicationContext.getCacheDir();
+        }
+        this.path = new File(dir, "loudrec_" + System.currentTimeMillis() + ".wav").getAbsolutePath();
     }
 
     private boolean init() {
