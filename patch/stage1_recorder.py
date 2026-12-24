@@ -329,7 +329,7 @@ CHAT_PATCHED = """            recording = !recording;
             // RAW_REC: asli recording ke saath local mix recording bhi chalu/band
             if (recording) {
                 TLRPC.Chat recChat = currentAccount.getMessagesController().getChat(chatId);
-                CallLoudRecorder.start(currentAccount.getAccountNumber(), chatId, title, recChat != null ? recChat.title : "");
+                CallLoudRecorder.start(currentAccount.getCurrentAccount(), chatId, title, recChat != null ? recChat.title : "");
             } else {
                 CallLoudRecorder.stop();
             }
