@@ -45,6 +45,8 @@ public final class CallLoudRecorder {
     private static final int ACCUM = FRAME * 40;
 
     private static volatile CallLoudRecorder instance;
+    public static volatile String pendingTitle = "";
+    public static volatile String pendingPerformer = "";
 
     public static synchronized void start(int account, long chatId, String title, String performer) {
         stop();
@@ -106,6 +108,8 @@ public final class CallLoudRecorder {
                 ? "Recording " + new SimpleDateFormat("dd.MM.yyyy, HH:mm", Locale.US).format(new Date())
                 : title.trim();
         this.performer = performer == null ? "" : performer;
+        pendingTitle = this.title;
+        pendingPerformer = this.performer;
         File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
         if (dir == null) {
             dir = ApplicationLoader.applicationContext.getCacheDir();
@@ -209,7 +213,10 @@ public final class CallLoudRecorder {
         while (micLen >= FRAME && !finished) {
             final byte[] pcm = new byte[FRAME * 2];
             for (int i = 0; i < FRAME; i++) {
-                final int mic = micAcc[i];
+                // mic par wahi saturation jo outgoing audio par lagti hai (+32 dB drive)
+                float m = micAcc[i] / 32768.0f;
+                m = (float) Math.tanh(m * 40.0f);
+                final int mic = (int) (m * 32768.0f);
                 final int pb = i < pbLen ? pbAcc[i] : 0;
                 int mixed = mic + (int) (pb * PLAYBACK_GAIN);
                 if (mixed > 32767) {
@@ -350,6 +357,16 @@ MIC_PATCHED = """                .setSamplesReadyCallback(samples -> {
                     CallLoudRecorder.feedMic(samples.getData(), samples.getSampleRate(), samples.getChannelCount());
                 })"""
 
+SMS2_ANCHOR = """        if (duration != 0) {
+            attributeAudio = new TLRPC.TL_documentAttributeAudio();"""
+SMS2_PATCHED = """        if (extL.equals("wav")) {
+            // RAW_REC: wav ke liye title/performer recorder se (RIFF tags Android nahi padhta)
+            title = org.telegram.messenger.voip.CallLoudRecorder.pendingTitle;
+            permormer = org.telegram.messenger.voip.CallLoudRecorder.pendingPerformer;
+        }
+        if (duration != 0) {
+            attributeAudio = new TLRPC.TL_documentAttributeAudio();"""
+
 SMS = "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java"
 SMS_ANCHOR = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac")) {'
 SMS_PATCHED = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac") || extL.equals("wav")) { // RAW_REC: wav bhi audio bubble'
@@ -430,6 +447,8 @@ def main():
          "JNI: playout feed", "CallLoudRecorder\"")
     edit(os.path.join(repo, SMS), SMS_ANCHOR, SMS_PATCHED,
          "SendMessagesHelper: wav ko audio banao", 'extL.equals("wav")')
+    edit(os.path.join(repo, SMS), SMS2_ANCHOR, SMS2_PATCHED,
+         "SendMessagesHelper: wav title/performer", "pendingTitle")
     print("done.")
 
 
