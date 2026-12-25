@@ -41,7 +41,7 @@ public final class CallLoudRecorder {
 
     private static final int RATE = 48000;
     private static final int FRAME = 480;
-    private static final float PLAYBACK_GAIN = 0.50f;
+    private static final float PLAYBACK_GAIN = 0.80f;
     private static final int ACCUM = FRAME * 40;
 
     private static volatile CallLoudRecorder instance;
@@ -95,6 +95,12 @@ public final class CallLoudRecorder {
     private final short[] pbAcc = new short[ACCUM];
     private int micLen;
     private int pbLen;
+
+    private int statMicFrames;
+    private int statPlayoutCalls;
+    private int statPlayoutRate;
+    private int statPlayoutChannels;
+    private int statPlayoutFrames;
 
     private RandomAccessFile raf;
     private long dataBytes;
@@ -178,15 +184,48 @@ public final class CallLoudRecorder {
         if (finished || data == null || sampleRate != RATE || channels <= 0) {
             return;
         }
+        statMicFrames += data.length / (2 * channels);
         micLen = append(micAcc, micLen, data, channels);
         encodeReady();
     }
 
     private synchronized void pushPlayout(byte[] data, int sampleRate, int channels) {
-        if (finished || data == null || sampleRate != RATE || channels <= 0) {
+        if (finished || data == null || channels <= 0 || sampleRate <= 0) {
             return;
         }
-        pbLen = append(pbAcc, pbLen, data, channels);
+        statPlayoutCalls++;
+        statPlayoutRate = sampleRate;
+        statPlayoutChannels = channels;
+        if (sampleRate == RATE) {
+            pbLen = append(pbAcc, pbLen, data, channels);
+            statPlayoutFrames += data.length / (2 * channels);
+        } else {
+            // 48k ke alawa sample rate aaye to linear resample
+            final int frames = data.length / (2 * channels);
+            if (frames <= 0) {
+                return;
+            }
+            final short[] mono = new short[frames];
+            for (int i = 0; i < frames; i++) {
+                int sum = 0;
+                for (int c = 0; c < channels; c++) {
+                    final int idx = (i * channels + c) * 2;
+                    sum += (short) (((data[idx + 1] & 0xff) << 8) | (data[idx] & 0xff));
+                }
+                mono[i] = (short) (sum / channels);
+            }
+            final int outFrames = (int) ((long) frames * RATE / sampleRate);
+            for (int i = 0; i < outFrames && pbLen < pbAcc.length - 1; i++) {
+                final float pos = (float) i * sampleRate / (float) RATE;
+                final int idx = (int) pos;
+                if (idx >= frames - 1) {
+                    break;
+                }
+                final float frac = pos - idx;
+                pbAcc[pbLen++] = (short) (mono[idx] * (1.0f - frac) + mono[idx + 1] * frac);
+            }
+            statPlayoutFrames += outFrames;
+        }
         if (pbLen > ACCUM - FRAME * 4) {
             pbLen = 0;
         }
@@ -260,6 +299,7 @@ public final class CallLoudRecorder {
         }
         release();
 
+        writeStats();
         final File f = new File(path);
         if (f.length() < 2000) {
             f.delete();
@@ -278,6 +318,25 @@ public final class CallLoudRecorder {
                 FileLog.e(e);
             }
         });
+    }
+
+    private void writeStats() {
+        try {
+            final File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+            if (dir == null) {
+                return;
+            }
+            final java.io.FileWriter w = new java.io.FileWriter(new File(dir, "loudrec_stats.txt"), false);
+            w.write("mic_frames=" + statMicFrames + "\n");
+            w.write("playout_calls=" + statPlayoutCalls + "\n");
+            w.write("playout_rate=" + statPlayoutRate + "\n");
+            w.write("playout_channels=" + statPlayoutChannels + "\n");
+            w.write("playout_frames=" + statPlayoutFrames + "\n");
+            w.write("data_bytes=" + dataBytes + "\n");
+            w.close();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
     }
 
     private static void ascii(ByteArrayOutputStream out, String s) {
@@ -391,6 +450,10 @@ JNI2_PATCHED = """    initWebRTC(env);
     std::shared_ptr<VideoCaptureInterface> videoCapture;
     if (videoCapturer) {"""
 
+OBS = "TMessagesProj/jni/tgcalls/tgcalls/group/GroupInstanceCustomImpl.cpp"
+OBS_ANCHOR = "        if (!_onPlayoutFrame || bytes_per_sample != num_channels * sizeof(int16_t)) {"
+OBS_PATCHED = "        if (!_onPlayoutFrame || bytes_per_sample != sizeof(int16_t)) {"
+
 SMS = "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java"
 SMS_ANCHOR = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac")) {'
 SMS_PATCHED = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac") || extL.equals("wav")) { // RAW_REC: wav bhi audio bubble'
@@ -462,6 +525,8 @@ def main():
          "SendMessagesHelper: wav ko audio banao", 'extL.equals("wav")')
     edit(os.path.join(repo, SMS), SMS2_ANCHOR, SMS2_PATCHED,
          "SendMessagesHelper: wav title/performer", "pendingTitle")
+    edit(os.path.join(repo, OBS), OBS_ANCHOR, OBS_PATCHED,
+         "tgcalls observer: stereo playout allow", "bytes_per_sample != sizeof(int16_t)")
     print("done.")
 
 
