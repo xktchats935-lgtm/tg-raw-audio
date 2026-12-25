@@ -350,6 +350,10 @@ MIC_PATCHED = """                .setSamplesReadyCallback(samples -> {
                     CallLoudRecorder.feedMic(samples.getData(), samples.getSampleRate(), samples.getChannelCount());
                 })"""
 
+SMS = "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java"
+SMS_ANCHOR = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac")) {'
+SMS_PATCHED = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac") || extL.equals("wav")) { // RAW_REC: wav bhi audio bubble'
+
 JNI_ANCHOR = """        descriptor.onPlayoutFrame = [broadcastAudio](int16_t *samples, size_t frames, size_t channels, uint32_t sampleRate) {
             broadcastAudio->render(samples, frames, channels, sampleRate);
         };"""
@@ -424,6 +428,8 @@ def main():
          "CallAudioDevice: mic feed", "CallLoudRecorder.feedMic")
     edit(os.path.join(repo, JNI), JNI_ANCHOR, JNI_PATCHED,
          "JNI: playout feed", "CallLoudRecorder\"")
+    edit(os.path.join(repo, SMS), SMS_ANCHOR, SMS_PATCHED,
+         "SendMessagesHelper: wav ko audio banao", 'extL.equals("wav")')
     print("done.")
 
 
