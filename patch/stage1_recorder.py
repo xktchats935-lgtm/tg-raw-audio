@@ -41,7 +41,7 @@ public final class CallLoudRecorder {
 
     private static final int RATE = 48000;
     private static final int FRAME = 480;
-    private static final float PLAYBACK_GAIN = 0.25f;
+    private static final float PLAYBACK_GAIN = 0.50f;
     private static final int ACCUM = FRAME * 40;
 
     private static volatile CallLoudRecorder instance;
@@ -367,6 +367,30 @@ SMS2_PATCHED = """        if (extL.equals("wav")) {
         if (duration != 0) {
             attributeAudio = new TLRPC.TL_documentAttributeAudio();"""
 
+JNI2_ANCHOR = """    initWebRTC(env);
+
+    std::shared_ptr<VideoCaptureInterface> videoCapture;
+    if (videoCapturer) {"""
+JNI2_PATCHED = """    initWebRTC(env);
+
+    // RAW_REC: CallLoudRecorder class yahan (Java thread) cache karo - audio thread par FindClass fail hota hai
+    static jclass loudRecorderClass = nullptr;
+    static jmethodID loudRecorderFeedPlayout = nullptr;
+    if (!loudRecorderClass) {
+        jclass local = env->FindClass("org/telegram/messenger/voip/CallLoudRecorder");
+        if (local) {
+            loudRecorderClass = (jclass) env->NewGlobalRef(local);
+            env->DeleteLocalRef(local);
+            loudRecorderFeedPlayout = env->GetStaticMethodID(loudRecorderClass, "feedPlayout", "([BII)V");
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+
+    std::shared_ptr<VideoCaptureInterface> videoCapture;
+    if (videoCapturer) {"""
+
 SMS = "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java"
 SMS_ANCHOR = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac")) {'
 SMS_PATCHED = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac") || extL.equals("wav")) { // RAW_REC: wav bhi audio bubble'
@@ -377,30 +401,17 @@ JNI_ANCHOR = """        descriptor.onPlayoutFrame = [broadcastAudio](int16_t *sa
 JNI_PATCHED = """        descriptor.onPlayoutFrame = [broadcastAudio](int16_t *samples, size_t frames, size_t channels, uint32_t sampleRate) {
             broadcastAudio->render(samples, frames, channels, sampleRate);
             // RAW_REC: playout (baaki sab participants) recording me
+            if (!loudRecorderClass || !loudRecorderFeedPlayout) {
+                return;
+            }
             tgvoip::jni::DoWithJNI([samples, frames, channels, sampleRate](JNIEnv *env) {
-                static jclass recorderClass = nullptr;
-                static jmethodID feedMethod = nullptr;
-                if (!recorderClass) {
-                    jclass local = env->FindClass("org/telegram/messenger/voip/CallLoudRecorder");
-                    if (local) {
-                        recorderClass = (jclass) env->NewGlobalRef(local);
-                        env->DeleteLocalRef(local);
-                        feedMethod = env->GetStaticMethodID(recorderClass, "feedPlayout", "([BII)V");
-                    }
-                    if (env->ExceptionCheck()) {
-                        env->ExceptionClear();
-                    }
-                }
-                if (!recorderClass || !feedMethod) {
-                    return;
-                }
                 const jint count = (jint) (frames * channels);
                 jbyteArray arr = env->NewByteArray(count * 2);
                 if (!arr) {
                     return;
                 }
                 env->SetByteArrayRegion(arr, 0, count * 2, reinterpret_cast<const jbyte *>(samples));
-                env->CallStaticVoidMethod(recorderClass, feedMethod, arr, (jint) sampleRate, (jint) channels);
+                env->CallStaticVoidMethod(loudRecorderClass, loudRecorderFeedPlayout, arr, (jint) sampleRate, (jint) channels);
                 env->DeleteLocalRef(arr);
                 if (env->ExceptionCheck()) {
                     env->ExceptionClear();
@@ -445,6 +456,8 @@ def main():
          "CallAudioDevice: mic feed", "CallLoudRecorder.feedMic")
     edit(os.path.join(repo, JNI), JNI_ANCHOR, JNI_PATCHED,
          "JNI: playout feed", "CallLoudRecorder\"")
+    edit(os.path.join(repo, JNI), JNI2_ANCHOR, JNI2_PATCHED,
+         "JNI: class cache on java thread", "static jclass loudRecorderClass = nullptr;")
     edit(os.path.join(repo, SMS), SMS_ANCHOR, SMS_PATCHED,
          "SendMessagesHelper: wav ko audio banao", 'extL.equals("wav")')
     edit(os.path.join(repo, SMS), SMS2_ANCHOR, SMS2_PATCHED,
