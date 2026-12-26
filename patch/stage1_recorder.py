@@ -42,6 +42,8 @@ public final class CallLoudRecorder {
     private static final int RATE = 48000;
     private static final int FRAME = 480;
     private static final float PLAYBACK_GAIN = 0.80f;
+    private static final float DUCK_GAIN = 0.50f;
+    private static final float DUCK_THRESHOLD = 1400.0f;
     private static final int ACCUM = FRAME * 40;
 
     private static volatile CallLoudRecorder instance;
@@ -101,6 +103,8 @@ public final class CallLoudRecorder {
     private int statPlayoutRate;
     private int statPlayoutChannels;
     private int statPlayoutFrames;
+    private float duckGain = 1.0f;
+    private float micEnv = 0.0f;
 
     private RandomAccessFile raf;
     private long dataBytes;
@@ -251,13 +255,30 @@ public final class CallLoudRecorder {
     private void encodeReady() {
         while (micLen >= FRAME && !finished) {
             final byte[] pcm = new byte[FRAME * 2];
+            final int[] micFrame = new int[FRAME];
+            float micPeak = 0.0f;
             for (int i = 0; i < FRAME; i++) {
                 // mic par wahi saturation jo outgoing audio par lagti hai (+32 dB drive)
                 float m = micAcc[i] / 32768.0f;
                 m = (float) Math.tanh(m * 40.0f);
                 final int mic = (int) (m * 32768.0f);
+                micFrame[i] = mic;
+                final float a = mic < 0 ? -mic : mic;
+                if (a > micPeak) {
+                    micPeak = a;
+                }
+            }
+            // sidechain ducking: mic me bolne par hi baaki sab ki awaz 50% hoti hai
+            micEnv = micPeak > micEnv ? micPeak : micEnv * 0.92f;
+            final float target = micEnv > DUCK_THRESHOLD ? DUCK_GAIN : 1.0f;
+            if (target < duckGain) {
+                duckGain = target; // turant duck
+            } else if (duckGain < target) {
+                duckGain = Math.min(target, duckGain + 0.04f); // dheere release
+            }
+            for (int i = 0; i < FRAME; i++) {
                 final int pb = i < pbLen ? pbAcc[i] : 0;
-                int mixed = mic + (int) (pb * PLAYBACK_GAIN);
+                int mixed = micFrame[i] + (int) (pb * duckGain);
                 if (mixed > 32767) {
                     mixed = 32767;
                 } else if (mixed < -32768) {
