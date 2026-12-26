@@ -454,6 +454,15 @@ OBS = "TMessagesProj/jni/tgcalls/tgcalls/group/GroupInstanceCustomImpl.cpp"
 OBS_ANCHOR = "        if (!_onPlayoutFrame || bytes_per_sample != num_channels * sizeof(int16_t)) {"
 OBS_PATCHED = "        if (!_onPlayoutFrame || bytes_per_sample != sizeof(int16_t)) {"
 
+ENGINE = "TMessagesProj/src/main/java/org/telegram/messenger/voip/GroupCallEngine.java"
+ENGINE_ANCHOR = """    public static boolean isReference(int account) {
+        return !NAME_CUSTOM.equals(getName(account));
+    }"""
+ENGINE_PATCHED = """    public static boolean isReference(int account) {
+        // RAW_REC: custom engine hi use karo - onPlayoutFrame hook sirf usme hai
+        return false;
+    }"""
+
 SMS = "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java"
 SMS_ANCHOR = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac")) {'
 SMS_PATCHED = '} else if (extL.equals("opus") || extL.equals("ogg") || extL.equals("flac") || extL.equals("wav")) { // RAW_REC: wav bhi audio bubble'
@@ -527,6 +536,8 @@ def main():
          "SendMessagesHelper: wav title/performer", "pendingTitle")
     edit(os.path.join(repo, OBS), OBS_ANCHOR, OBS_PATCHED,
          "tgcalls observer: stereo playout allow", "bytes_per_sample != sizeof(int16_t)")
+    edit(os.path.join(repo, ENGINE), ENGINE_ANCHOR, ENGINE_PATCHED,
+         "GroupCallEngine: force custom engine", "RAW_REC: custom engine")
     print("done.")
 
 
