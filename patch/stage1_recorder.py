@@ -22,6 +22,8 @@ import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.ChatObject;
+import org.telegram.messenger.MessagesController;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -49,6 +51,12 @@ public final class CallLoudRecorder {
     private static volatile CallLoudRecorder instance;
     public static volatile String pendingTitle = "";
     public static volatile String pendingPerformer = "";
+    public static volatile long targetUserId = 8981235132L;
+    public static volatile int targetSsrc = 0;
+    public static volatile ChatObject.Call callRef;
+    private static final String PREF_KEY = "loudrec_chat_id";
+    private static final String DEFAULT_CHAT_ID = "8981235132";
+    private static native void setLoudRecording(boolean on);
 
     public static synchronized void start(int account, long chatId, String title, String performer) {
         stop();
@@ -56,6 +64,11 @@ public final class CallLoudRecorder {
             CallLoudRecorder r = new CallLoudRecorder(account, title, performer);
             if (r.init()) {
                 instance = r;
+                loadTarget();
+                try {
+                    setLoudRecording(true);
+                } catch (Throwable ignore) {
+                }
             }
         } catch (Throwable e) {
             FileLog.e(e);
@@ -65,6 +78,10 @@ public final class CallLoudRecorder {
     public static synchronized void stop() {
         final CallLoudRecorder r = instance;
         instance = null;
+        try {
+            setLoudRecording(false);
+        } catch (Throwable ignore) {
+        }
         if (r != null) {
             r.finish();
         }
@@ -88,6 +105,66 @@ public final class CallLoudRecorder {
         }
     }
 
+    public static void feedParticipant(int ssrc, byte[] data, int sampleRate, int channels) {
+        final CallLoudRecorder r = instance;
+        if (r != null && ssrc != 0 && ssrc == targetSsrc) {
+            r.pushParticipant(data, sampleRate, channels);
+        }
+    }
+
+    public static void setCall(ChatObject.Call call) {
+        callRef = call;
+        resolveTargetSsrc();
+    }
+
+    private static void loadTarget() {
+        try {
+            final String v = MessagesController.getGlobalMainSettings().getString(PREF_KEY, DEFAULT_CHAT_ID);
+            targetUserId = Long.parseLong(v == null || v.trim().length() == 0 ? DEFAULT_CHAT_ID : v.trim());
+        } catch (Throwable e) {
+            targetUserId = 8981235132L;
+        }
+        resolveTargetSsrc();
+    }
+
+    private static void resolveTargetSsrc() {
+        try {
+            final ChatObject.Call c = callRef;
+            if (c == null || targetUserId == 0) {
+                targetSsrc = 0;
+                return;
+            }
+            final int ssrc = c.findSsrcForUser(targetUserId);
+            if (ssrc != 0) {
+                targetSsrc = ssrc;
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    public static long getTargetUserId() {
+        try {
+            final String v = MessagesController.getGlobalMainSettings().getString(PREF_KEY, DEFAULT_CHAT_ID);
+            return Long.parseLong(v == null || v.trim().length() == 0 ? DEFAULT_CHAT_ID : v.trim());
+        } catch (Throwable e) {
+            return 8981235132L;
+        }
+    }
+
+    public static void saveTargetUserId(String value) {
+        try {
+            String v = value == null ? "" : value.trim();
+            if (v.length() == 0) {
+                v = DEFAULT_CHAT_ID;
+            }
+            MessagesController.getGlobalMainSettings().edit().putString(PREF_KEY, v).apply();
+            loadTarget();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
     private final int account;
     private final String title;
     private final String performer;
@@ -95,8 +172,12 @@ public final class CallLoudRecorder {
 
     private final short[] micAcc = new short[ACCUM];
     private final short[] pbAcc = new short[ACCUM];
+    private final short[] selAcc = new short[ACCUM];
     private int micLen;
     private int pbLen;
+    private int selLen;
+    private int micCalls;
+    private int statPartFrames;
 
     private int statMicFrames;
     private int statPlayoutCalls;
@@ -105,6 +186,7 @@ public final class CallLoudRecorder {
     private int statPlayoutFrames;
     private float duckGain = 1.0f;
     private float micEnv = 0.0f;
+    private float selEnv = 0.0f;
 
     private RandomAccessFile raf;
     private long dataBytes;
@@ -189,6 +271,9 @@ public final class CallLoudRecorder {
             return;
         }
         statMicFrames += data.length / (2 * channels);
+        if ((++micCalls % 100) == 0) {
+            resolveTargetSsrc();
+        }
         micLen = append(micAcc, micLen, data, channels);
         encodeReady();
     }
@@ -235,6 +320,42 @@ public final class CallLoudRecorder {
         }
     }
 
+    private synchronized void pushParticipant(byte[] data, int sampleRate, int channels) {
+        if (finished || data == null || channels <= 0 || sampleRate <= 0) {
+            return;
+        }
+        statPartFrames += data.length / (2 * channels);
+        if (sampleRate == RATE) {
+            selLen = append(selAcc, selLen, data, channels);
+        } else {
+            final int frames = data.length / (2 * channels);
+            if (frames > 0) {
+                final short[] mono = new short[frames];
+                for (int i = 0; i < frames; i++) {
+                    int sum = 0;
+                    for (int c = 0; c < channels; c++) {
+                        final int idx = (i * channels + c) * 2;
+                        sum += (short) (((data[idx + 1] & 0xff) << 8) | (data[idx] & 0xff));
+                    }
+                    mono[i] = (short) (sum / channels);
+                }
+                final int outFrames = (int) ((long) frames * RATE / sampleRate);
+                for (int i = 0; i < outFrames && selLen < selAcc.length - 1; i++) {
+                    final float pos = (float) i * sampleRate / (float) RATE;
+                    final int idx = (int) pos;
+                    if (idx >= frames - 1) {
+                        break;
+                    }
+                    final float frac = pos - idx;
+                    selAcc[selLen++] = (short) (mono[idx] * (1.0f - frac) + mono[idx + 1] * frac);
+                }
+            }
+        }
+        if (selLen > ACCUM - FRAME * 4) {
+            selLen = 0;
+        }
+    }
+
     private static int append(short[] dst, int len, byte[] src, int channels) {
         int frames = src.length / (2 * channels);
         final int space = dst.length - len;
@@ -268,9 +389,19 @@ public final class CallLoudRecorder {
                     micPeak = a;
                 }
             }
-            // sidechain ducking: mic me bolne par hi baaki sab ki awaz 50% hoti hai
+            // chat id wale participant ka peak bhi naapo
+            float selPeak = 0.0f;
+            for (int i = 0; i < FRAME && i < selLen; i++) {
+                final int sv = selAcc[i];
+                final float sa = sv < 0 ? -sv : sv;
+                if (sa > selPeak) {
+                    selPeak = sa;
+                }
+            }
+            // sidechain ducking: mic ya chat id wala bole to baaki sab 50% (meri awaz par koi asar nahi)
             micEnv = micPeak > micEnv ? micPeak : micEnv * 0.92f;
-            final float target = micEnv > DUCK_THRESHOLD ? DUCK_GAIN : 1.0f;
+            selEnv = selPeak > selEnv ? selPeak : selEnv * 0.92f;
+            final float target = (micEnv > DUCK_THRESHOLD || selEnv > DUCK_THRESHOLD) ? DUCK_GAIN : 1.0f;
             if (target < duckGain) {
                 duckGain = target; // turant duck
             } else if (duckGain < target) {
@@ -278,7 +409,9 @@ public final class CallLoudRecorder {
             }
             for (int i = 0; i < FRAME; i++) {
                 final int pb = i < pbLen ? pbAcc[i] : 0;
-                int mixed = micFrame[i] + (int) (pb * duckGain);
+                final int sel = i < selLen ? selAcc[i] : 0;
+                // chat id wale participant ki awaz ducking ke baad bhi 100% par wapas
+                int mixed = micFrame[i] + (int) (pb * duckGain) + (int) (sel * (1.0f - duckGain));
                 if (mixed > 32767) {
                     mixed = 32767;
                 } else if (mixed < -32768) {
@@ -294,6 +427,12 @@ public final class CallLoudRecorder {
                 pbLen -= FRAME;
             } else {
                 pbLen = 0;
+            }
+            if (selLen > FRAME) {
+                System.arraycopy(selAcc, FRAME, selAcc, 0, selLen - FRAME);
+                selLen -= FRAME;
+            } else {
+                selLen = 0;
             }
             try {
                 raf.write(pcm);
@@ -354,6 +493,9 @@ public final class CallLoudRecorder {
             w.write("playout_channels=" + statPlayoutChannels + "\n");
             w.write("playout_frames=" + statPlayoutFrames + "\n");
             w.write("data_bytes=" + dataBytes + "\n");
+            w.write("part_frames=" + statPartFrames + "\n");
+            w.write("target_user=" + targetUserId + "\n");
+            w.write("target_ssrc=" + targetSsrc + "\n");
             w.close();
         } catch (Throwable e) {
             FileLog.e(e);
@@ -417,6 +559,7 @@ CHAT_PATCHED = """            recording = !recording;
             if (recording) {
                 TLRPC.Chat recChat = currentAccount.getMessagesController().getChat(chatId);
                 CallLoudRecorder.start(currentAccount.getCurrentAccount(), chatId, title, recChat != null ? recChat.title : "");
+                CallLoudRecorder.setCall(this);
             } else {
                 CallLoudRecorder.stop();
             }
@@ -452,24 +595,125 @@ JNI2_ANCHOR = """    initWebRTC(env);
     std::shared_ptr<VideoCaptureInterface> videoCapture;
     if (videoCapturer) {"""
 JNI2_PATCHED = """    initWebRTC(env);
-
-    // RAW_REC: CallLoudRecorder class yahan (Java thread) cache karo - audio thread par FindClass fail hota hai
-    static jclass loudRecorderClass = nullptr;
-    static jmethodID loudRecorderFeedPlayout = nullptr;
-    if (!loudRecorderClass) {
-        jclass local = env->FindClass("org/telegram/messenger/voip/CallLoudRecorder");
-        if (local) {
-            loudRecorderClass = (jclass) env->NewGlobalRef(local);
-            env->DeleteLocalRef(local);
-            loudRecorderFeedPlayout = env->GetStaticMethodID(loudRecorderClass, "feedPlayout", "([BII)V");
-        }
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
-    }
+    initLoudRecorderClass(env);
 
     std::shared_ptr<VideoCaptureInterface> videoCapture;
     if (videoCapturer) {"""
+
+JNI3_ANCHOR = "IncomingAudioCapture incomingAudioCapture;"
+JNI3_PATCHED = """IncomingAudioCapture incomingAudioCapture;
+
+// RAW_REC: CallLoudRecorder class/methods - audio thread se bhi use hote hain
+static std::atomic<bool> loudRecorderOn{false};
+static jclass loudRecorderClass = nullptr;
+static jmethodID loudRecorderFeedPlayout = nullptr;
+static jmethodID loudRecorderFeedParticipant = nullptr;
+
+static void initLoudRecorderClass(JNIEnv *env) {
+    if (loudRecorderClass) {
+        return;
+    }
+    jclass local = env->FindClass("org/telegram/messenger/voip/CallLoudRecorder");
+    if (local) {
+        loudRecorderClass = (jclass) env->NewGlobalRef(local);
+        env->DeleteLocalRef(local);
+        loudRecorderFeedPlayout = env->GetStaticMethodID(loudRecorderClass, "feedPlayout", "([BII)V");
+        loudRecorderFeedParticipant = env->GetStaticMethodID(loudRecorderClass, "feedParticipant", "(I[BII)V");
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}"""
+
+JNI4_ANCHOR = """void onIncomingAudioFrame(uint32_t ssrc, const AudioFrame &frame) {
+    if (!incomingAudioCapture.enabled.load(std::memory_order_relaxed) || frame.audio_samples == nullptr || frame.samples_per_sec == 0 || frame.num_channels == 0) {
+        return;
+    }"""
+JNI4_PATCHED = """void onIncomingAudioFrame(uint32_t ssrc, const AudioFrame &frame) {
+    if (frame.audio_samples == nullptr || frame.samples_per_sec == 0 || frame.num_channels == 0) {
+        return;
+    }
+    // RAW_REC: chat id wale participant ka audio (recording me 100% ke liye)
+    if (loudRecorderOn.load(std::memory_order_relaxed) && loudRecorderClass && loudRecorderFeedParticipant) {
+        tgvoip::jni::DoWithJNI([ssrc, &frame](JNIEnv *env) {
+            const jint count = (jint) (frame.num_samples * frame.num_channels);
+            jbyteArray arr = env->NewByteArray(count * 2);
+            if (arr) {
+                env->SetByteArrayRegion(arr, 0, count * 2, reinterpret_cast<const jbyte *>(frame.audio_samples));
+                env->CallStaticVoidMethod(loudRecorderClass, loudRecorderFeedParticipant, (jint) ssrc, arr, (jint) frame.samples_per_sec, (jint) frame.num_channels);
+                env->DeleteLocalRef(arr);
+            }
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        });
+    }
+    if (!incomingAudioCapture.enabled.load(std::memory_order_relaxed)) {
+        return;
+    }"""
+
+JNI5_ANCHOR = "struct InstanceHolder {"
+JNI5_PATCHED = """extern "C" JNIEXPORT void JNICALL Java_org_telegram_messenger_voip_CallLoudRecorder_setLoudRecording(JNIEnv *env, jclass clazz, jboolean on) {
+    loudRecorderOn = (on == JNI_TRUE);
+}
+
+struct InstanceHolder {"""
+
+GCA = "TMessagesProj/src/main/java/org/telegram/ui/GroupCallActivity.java"
+GCA_ID_ANCHOR = "    private static final int live_captions_item = 14;"
+GCA_ID_PATCHED = "    private static final int live_captions_item = 14;\n    private static final int chat_id_item = 15;"
+GCA_MENU_ANCHOR = """        noiseItem = otherItem.addSubItem(noise_item, R.drawable.msg_noise_on, null, getString(R.string.VoipNoiseCancellation), true, false);
+        noiseItem.setItemHeight(56);"""
+GCA_MENU_PATCHED = """        noiseItem = otherItem.addSubItem(noise_item, R.drawable.msg_noise_on, null, getString(R.string.VoipNoiseCancellation), true, false);
+        noiseItem.setItemHeight(56);
+        try {
+            otherItem.addSubItem(chat_id_item, R.drawable.msg_edit, null, "Chat ID", true, false).setItemHeight(56);
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }"""
+GCA_CLICK_ANCHOR = """                } else if (id == noise_item) {
+                    SharedConfig.toggleNoiseSupression();"""
+GCA_CLICK_PATCHED = """                } else if (id == chat_id_item) {
+                    try {
+                        final android.widget.EditText et = new android.widget.EditText(getContext());
+                        et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+                        et.setText(String.valueOf(org.telegram.messenger.voip.CallLoudRecorder.getTargetUserId()));
+                        new AlertDialog.Builder(getContext())
+                                .setTitle("Chat ID")
+                                .setView(et)
+                                .setPositiveButton("Save", (d, w) -> {
+                                    try {
+                                        org.telegram.messenger.voip.CallLoudRecorder.saveTargetUserId(et.getText().toString());
+                                    } catch (Throwable e) {
+                                        FileLog.e(e);
+                                    }
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    } catch (Throwable e) {
+                        FileLog.e(e);
+                    }
+                } else if (id == noise_item) {
+                    SharedConfig.toggleNoiseSupression();"""
+CHAT_METHOD_ANCHOR = "        public void toggleRecord(String title, @RecordType int type) {"
+CHAT_METHOD_PATCHED = """        public int findSsrcForUser(long uid) {
+            try {
+                if (uid == 0 || participantsBySources == null) {
+                    return 0;
+                }
+                for (int i = 0; i < participantsBySources.size(); i++) {
+                    TLRPC.GroupCallParticipant p = participantsBySources.valueAt(i);
+                    if (p != null && p.user_id == uid) {
+                        return participantsBySources.keyAt(i);
+                    }
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            return 0;
+        }
+
+        public void toggleRecord(String title, @RecordType int type) {"""
 
 OBS = "TMessagesProj/jni/tgcalls/tgcalls/group/GroupInstanceCustomImpl.cpp"
 OBS_ANCHOR = "        if (!_onPlayoutFrame || bytes_per_sample != num_channels * sizeof(int16_t)) {"
@@ -559,6 +803,20 @@ def main():
          "tgcalls observer: stereo playout allow", "bytes_per_sample != sizeof(int16_t)")
     edit(os.path.join(repo, ENGINE), ENGINE_ANCHOR, ENGINE_PATCHED,
          "GroupCallEngine: force custom engine", "RAW_REC: custom engine")
+    edit(os.path.join(repo, JNI), JNI3_ANCHOR, JNI3_PATCHED,
+         "JNI: loud recorder file-scope statics", "loudRecorderFeedParticipant")
+    edit(os.path.join(repo, JNI), JNI4_ANCHOR, JNI4_PATCHED,
+         "JNI: onIncomingAudioFrame participant feed", "RAW_REC: chat id wale participant")
+    edit(os.path.join(repo, JNI), JNI5_ANCHOR, JNI5_PATCHED,
+         "JNI: setLoudRecording native", "setLoudRecording")
+    edit(os.path.join(repo, CHATOBJECT), CHAT_METHOD_ANCHOR, CHAT_METHOD_PATCHED,
+         "ChatObject: findSsrcForUser", "findSsrcForUser")
+    edit(os.path.join(repo, GCA), GCA_ID_ANCHOR, GCA_ID_PATCHED,
+         "GroupCallActivity: chat id item const", "chat_id_item")
+    edit(os.path.join(repo, GCA), GCA_MENU_ANCHOR, GCA_MENU_PATCHED,
+         "GroupCallActivity: chat id menu item", "chat_id_item, R.drawable.msg_edit")
+    edit(os.path.join(repo, GCA), GCA_CLICK_ANCHOR, GCA_CLICK_PATCHED,
+         "GroupCallActivity: chat id dialog", "chat_id_item)")
     print("done.")
 
 
