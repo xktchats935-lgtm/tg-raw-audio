@@ -703,7 +703,7 @@ CHAT_METHOD_PATCHED = """        public int findSsrcForUser(long uid) {
                 }
                 for (int i = 0; i < participantsBySources.size(); i++) {
                     TLRPC.GroupCallParticipant p = participantsBySources.valueAt(i);
-                    if (p != null && p.user_id == uid) {
+                    if (p != null && p.peer != null && MessageObject.getPeerId(p.peer) == uid) {
                         return participantsBySources.keyAt(i);
                     }
                 }
