@@ -107,8 +107,8 @@ public final class CallLoudRecorder {
 
     public static void feedParticipant(int ssrc, byte[] data, int sampleRate, int channels) {
         final CallLoudRecorder r = instance;
-        if (r != null && ssrc != 0 && ssrc == targetSsrc) {
-            r.pushParticipant(data, sampleRate, channels);
+        if (r != null && ssrc != 0 && data != null) {
+            r.pushParticipant(ssrc, data, sampleRate, channels);
         }
     }
 
@@ -172,12 +172,11 @@ public final class CallLoudRecorder {
 
     private final short[] micAcc = new short[ACCUM];
     private final short[] pbAcc = new short[ACCUM];
-    private final short[] selAcc = new short[ACCUM];
     private int micLen;
     private int pbLen;
-    private int selLen;
     private int micCalls;
     private int statPartFrames;
+    private final java.util.HashMap<Integer, Part> parts = new java.util.HashMap<>();
 
     private int statMicFrames;
     private int statPlayoutCalls;
@@ -186,7 +185,7 @@ public final class CallLoudRecorder {
     private int statPlayoutFrames;
     private float duckGain = 1.0f;
     private float micEnv = 0.0f;
-    private float selEnv = 0.0f;
+    private float micLevel = 0.0f;
 
     private RandomAccessFile raf;
     private long dataBytes;
@@ -320,39 +319,22 @@ public final class CallLoudRecorder {
         }
     }
 
-    private synchronized void pushParticipant(byte[] data, int sampleRate, int channels) {
-        if (finished || data == null || channels <= 0 || sampleRate <= 0) {
+    private synchronized void pushParticipant(int ssrc, byte[] data, int sampleRate, int channels) {
+        if (finished || data == null || channels <= 0 || sampleRate != RATE) {
             return;
         }
-        statPartFrames += data.length / (2 * channels);
-        if (sampleRate == RATE) {
-            selLen = append(selAcc, selLen, data, channels);
-        } else {
-            final int frames = data.length / (2 * channels);
-            if (frames > 0) {
-                final short[] mono = new short[frames];
-                for (int i = 0; i < frames; i++) {
-                    int sum = 0;
-                    for (int c = 0; c < channels; c++) {
-                        final int idx = (i * channels + c) * 2;
-                        sum += (short) (((data[idx + 1] & 0xff) << 8) | (data[idx] & 0xff));
-                    }
-                    mono[i] = (short) (sum / channels);
-                }
-                final int outFrames = (int) ((long) frames * RATE / sampleRate);
-                for (int i = 0; i < outFrames && selLen < selAcc.length - 1; i++) {
-                    final float pos = (float) i * sampleRate / (float) RATE;
-                    final int idx = (int) pos;
-                    if (idx >= frames - 1) {
-                        break;
-                    }
-                    final float frac = pos - idx;
-                    selAcc[selLen++] = (short) (mono[idx] * (1.0f - frac) + mono[idx + 1] * frac);
-                }
+        Part p = parts.get(ssrc);
+        if (p == null) {
+            if (parts.size() >= 24) {
+                return;
             }
+            p = new Part();
+            parts.put(ssrc, p);
         }
-        if (selLen > ACCUM - FRAME * 4) {
-            selLen = 0;
+        statPartFrames += data.length / (2 * channels);
+        p.len = append(p.acc, p.len, data, channels);
+        if (p.len > ACCUM - FRAME * 4) {
+            p.len = 0;
         }
     }
 
@@ -378,51 +360,109 @@ public final class CallLoudRecorder {
             return;
         }
         final byte[] pcm = new byte[FRAME * 2];
-        final int[] micFrame = new int[FRAME];
+        final int[] mix = new int[FRAME];
         float micPeak = 0.0f;
+        float micAbs = 0.0f;
         for (int i = 0; i < FRAME; i++) {
             // mic par wahi saturation jo outgoing audio par lagti hai (+32 dB drive)
             final int raw = i < micLen ? micAcc[i] : 0;
+            micAbs += raw < 0 ? -raw : raw;
             float m = raw / 32768.0f;
             m = (float) Math.tanh(m * 40.0f);
-                final int mic = (int) (m * 32768.0f);
-                micFrame[i] = mic;
-                final float a = mic < 0 ? -mic : mic;
-                if (a > micPeak) {
-                    micPeak = a;
-                }
+            final int mic = (int) (m * 32768.0f);
+            mix[i] = mic;
+            final float a = mic < 0 ? -mic : mic;
+            if (a > micPeak) {
+                micPeak = a;
             }
-            // chat id wale participant ka peak bhi naapo
-            float selPeak = 0.0f;
-            for (int i = 0; i < FRAME && i < selLen; i++) {
-                final int sv = selAcc[i];
+        }
+        micAbs /= FRAME;
+        micEnv = micPeak > micEnv ? micPeak : micEnv * 0.92f;
+        micLevel = micAbs > micLevel ? micAbs : micLevel * 0.92f;
+
+        // har participant ka level (peak + average) naapo
+        float anchorEnv = micEnv;
+        float anchorLevel = micLevel;
+        for (java.util.Map.Entry<Integer, Part> e : parts.entrySet()) {
+            final Part p = e.getValue();
+            float pk = 0.0f;
+            float ab = 0.0f;
+            final int n = p.len < FRAME ? p.len : FRAME;
+            for (int i = 0; i < n; i++) {
+                final int sv = p.acc[i];
                 final float sa = sv < 0 ? -sv : sv;
-                if (sa > selPeak) {
-                    selPeak = sa;
+                if (sa > pk) {
+                    pk = sa;
+                }
+                ab += sa;
+            }
+            if (n > 0) {
+                ab /= n;
+            }
+            p.env = pk > p.env ? pk : p.env * 0.92f;
+            p.level = ab > p.level ? ab : p.level * 0.92f;
+            if (e.getKey() == targetSsrc) {
+                if (p.env > anchorEnv) {
+                    anchorEnv = p.env;
+                }
+                if (p.level > anchorLevel) {
+                    anchorLevel = p.level;
                 }
             }
-            // sidechain ducking: mic ya chat id wala bole to baaki sab 50% (meri awaz par koi asar nahi)
-            micEnv = micPeak > micEnv ? micPeak : micEnv * 0.92f;
-            selEnv = selPeak > selEnv ? selPeak : selEnv * 0.92f;
-            final float target = (micEnv > DUCK_THRESHOLD || selEnv > DUCK_THRESHOLD) ? DUCK_GAIN : 1.0f;
+        }
+        final boolean speaking = anchorEnv > DUCK_THRESHOLD;
+
+        if (parts.isEmpty()) {
+            // fallback: playout mix (agar per participant audio na mile)
+            final float target = speaking ? DUCK_GAIN : 1.0f;
             if (target < duckGain) {
-                duckGain = target; // turant duck
+                duckGain = target;
             } else if (duckGain < target) {
-                duckGain = Math.min(target, duckGain + 0.04f); // dheere release
+                duckGain = Math.min(target, duckGain + 0.04f);
             }
             for (int i = 0; i < FRAME; i++) {
                 final int pb = i < pbLen ? pbAcc[i] : 0;
-                final int sel = i < selLen ? selAcc[i] : 0;
-                // chat id wale participant ki awaz ducking ke baad bhi 100% par wapas
-                int mixed = micFrame[i] + (int) (pb * duckGain) + (int) (sel * (1.0f - duckGain));
-                if (mixed > 32767) {
-                    mixed = 32767;
-                } else if (mixed < -32768) {
-                    mixed = -32768;
-                }
-                pcm[i * 2] = (byte) (mixed & 0xff);
-                pcm[i * 2 + 1] = (byte) ((mixed >> 8) & 0xff);
+                mix[i] += (int) (pb * duckGain);
             }
+        } else {
+            // per participant gain: jitna loud utna zyada kam
+            for (java.util.Map.Entry<Integer, Part> e : parts.entrySet()) {
+                final Part p = e.getValue();
+                final boolean isTarget = e.getKey() == targetSsrc;
+                float target;
+                if (!speaking || isTarget) {
+                    target = 1.0f;
+                } else if (p.level > anchorLevel && anchorLevel > 0.0f) {
+                    target = 0.5f * anchorLevel / p.level;
+                    if (target < 0.05f) {
+                        target = 0.05f;
+                    }
+                } else {
+                    target = 0.5f;
+                }
+                if (target < p.gain) {
+                    p.gain = target;
+                } else if (p.gain < target) {
+                    p.gain = Math.min(target, p.gain + 0.04f);
+                }
+                final int n = p.len < FRAME ? p.len : FRAME;
+                for (int i = 0; i < n; i++) {
+                    mix[i] += (int) (p.acc[i] * p.gain);
+                }
+            }
+        }
+
+        for (int i = 0; i < FRAME; i++) {
+            int v = mix[i];
+            if (v > 32767) {
+                v = 32767;
+            } else if (v < -32768) {
+                v = -32768;
+            }
+            pcm[i * 2] = (byte) (v & 0xff);
+            pcm[i * 2 + 1] = (byte) ((v >> 8) & 0xff);
+        }
+
         if (micLen > FRAME) {
             System.arraycopy(micAcc, FRAME, micAcc, 0, micLen - FRAME);
             micLen -= FRAME;
@@ -435,11 +475,14 @@ public final class CallLoudRecorder {
         } else {
             pbLen = 0;
         }
-        if (selLen > FRAME) {
-            System.arraycopy(selAcc, FRAME, selAcc, 0, selLen - FRAME);
-            selLen -= FRAME;
-        } else {
-            selLen = 0;
+        for (java.util.Map.Entry<Integer, Part> e : parts.entrySet()) {
+            final Part p = e.getValue();
+            if (p.len > FRAME) {
+                System.arraycopy(p.acc, FRAME, p.acc, 0, p.len - FRAME);
+                p.len -= FRAME;
+            } else {
+                p.len = 0;
+            }
         }
         try {
             raf.write(pcm);
@@ -448,6 +491,14 @@ public final class CallLoudRecorder {
             FileLog.e(e);
             finished = true;
         }
+    }
+
+    private static final class Part {
+        final short[] acc = new short[ACCUM];
+        int len;
+        float env;
+        float level;
+        float gain = 1.0f;
     }
 
     private void startTicker() {
@@ -534,6 +585,7 @@ public final class CallLoudRecorder {
             w.write("part_frames=" + statPartFrames + "\n");
             w.write("target_user=" + targetUserId + "\n");
             w.write("target_ssrc=" + targetSsrc + "\n");
+            w.write("parts=" + parts.size() + "\n");
             w.close();
         } catch (Throwable e) {
             FileLog.e(e);
