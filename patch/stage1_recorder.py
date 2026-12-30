@@ -805,7 +805,7 @@ CHAT_METHOD_PATCHED = """        public int findSsrcForUser(long uid) {
 
         public void toggleRecord(String title, @RecordType int type) {"""
 
-OBS = "TMessagesProj/jni/tgcalls/tgcalls/group/GroupInstanceCustomImpl.cpp"
+OBS = "TMessagesProj/jni/tgcalls/tgcalls/group/GroupAudioFrameObserver.h"
 OBS_ANCHOR = "        if (!_onPlayoutFrame || bytes_per_sample != num_channels * sizeof(int16_t)) {"
 OBS_PATCHED = "        if (!_onPlayoutFrame || bytes_per_sample != sizeof(int16_t)) {"
 
