@@ -258,6 +258,7 @@ public final class CallLoudRecorder {
             headerSize = header.length;
             raf.write(header);
             dataBytes = 0;
+            startTicker();
             return true;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -275,7 +276,6 @@ public final class CallLoudRecorder {
             resolveTargetSsrc();
         }
         micLen = append(micAcc, micLen, data, channels);
-        encodeReady();
     }
 
     private synchronized void pushPlayout(byte[] data, int sampleRate, int channels) {
@@ -373,15 +373,18 @@ public final class CallLoudRecorder {
         return len + frames;
     }
 
-    private void encodeReady() {
-        while (micLen >= FRAME && !finished) {
-            final byte[] pcm = new byte[FRAME * 2];
-            final int[] micFrame = new int[FRAME];
-            float micPeak = 0.0f;
-            for (int i = 0; i < FRAME; i++) {
-                // mic par wahi saturation jo outgoing audio par lagti hai (+32 dB drive)
-                float m = micAcc[i] / 32768.0f;
-                m = (float) Math.tanh(m * 40.0f);
+    private void writeFrame() {
+        if (finished) {
+            return;
+        }
+        final byte[] pcm = new byte[FRAME * 2];
+        final int[] micFrame = new int[FRAME];
+        float micPeak = 0.0f;
+        for (int i = 0; i < FRAME; i++) {
+            // mic par wahi saturation jo outgoing audio par lagti hai (+32 dB drive)
+            final int raw = i < micLen ? micAcc[i] : 0;
+            float m = raw / 32768.0f;
+            m = (float) Math.tanh(m * 40.0f);
                 final int mic = (int) (m * 32768.0f);
                 micFrame[i] = mic;
                 final float a = mic < 0 ? -mic : mic;
@@ -420,31 +423,66 @@ public final class CallLoudRecorder {
                 pcm[i * 2] = (byte) (mixed & 0xff);
                 pcm[i * 2 + 1] = (byte) ((mixed >> 8) & 0xff);
             }
+        if (micLen > FRAME) {
             System.arraycopy(micAcc, FRAME, micAcc, 0, micLen - FRAME);
             micLen -= FRAME;
-            if (pbLen > FRAME) {
-                System.arraycopy(pbAcc, FRAME, pbAcc, 0, pbLen - FRAME);
-                pbLen -= FRAME;
-            } else {
-                pbLen = 0;
-            }
-            if (selLen > FRAME) {
-                System.arraycopy(selAcc, FRAME, selAcc, 0, selLen - FRAME);
-                selLen -= FRAME;
-            } else {
-                selLen = 0;
-            }
-            try {
-                raf.write(pcm);
-                dataBytes += pcm.length;
-            } catch (Throwable e) {
-                FileLog.e(e);
-                finished = true;
-            }
+        } else {
+            micLen = 0;
+        }
+        if (pbLen > FRAME) {
+            System.arraycopy(pbAcc, FRAME, pbAcc, 0, pbLen - FRAME);
+            pbLen -= FRAME;
+        } else {
+            pbLen = 0;
+        }
+        if (selLen > FRAME) {
+            System.arraycopy(selAcc, FRAME, selAcc, 0, selLen - FRAME);
+            selLen -= FRAME;
+        } else {
+            selLen = 0;
+        }
+        try {
+            raf.write(pcm);
+            dataBytes += pcm.length;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            finished = true;
         }
     }
 
-    private void finish() {
+    private void startTicker() {
+        final Thread t = new Thread(() -> {
+            long next = System.nanoTime();
+            try {
+                while (!finished) {
+                    final long now = System.nanoTime();
+                    if (now < next) {
+                        final long sleepMs = (next - now) / 1000000L;
+                        if (sleepMs > 0) {
+                            Thread.sleep(sleepMs);
+                        }
+                        continue;
+                    }
+                    synchronized (this) {
+                        if (finished) {
+                            break;
+                        }
+                        writeFrame();
+                    }
+                    next += 10000000L; // 10 ms
+                    if (System.nanoTime() - next > 500000000L) {
+                        next = System.nanoTime();
+                    }
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }, "loudrec-ticker");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private synchronized void finish() {
         finished = true;
         try {
             if (raf != null) {
