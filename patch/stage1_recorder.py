@@ -46,6 +46,8 @@ public final class CallLoudRecorder {
     private static final float PLAYBACK_GAIN = 0.80f;
     private static final float DUCK_GAIN = 0.50f;
     private static final float DUCK_THRESHOLD = 1400.0f;
+    private static final int ECHO_DELAY = 8640;      // 180 ms @ 48 kHz
+    private static final float ECHO_FEEDBACK = 0.42f;
     private static final int ACCUM = FRAME * 40;
 
     private static volatile CallLoudRecorder instance;
@@ -55,6 +57,10 @@ public final class CallLoudRecorder {
     public static volatile int targetSsrc = 0;
     public static volatile ChatObject.Call callRef;
     private static final String PREF_KEY = "loudrec_chat_id";
+    private static final String PREF_MODE = "loudrec_duck_mode";
+    private static final String PREF_ECHO = "loudrec_echo";
+    public static volatile String duckMode = "default";
+    public static volatile boolean echoEnabled = false;
     private static final String DEFAULT_CHAT_ID = "8981235132";
     private static native void setLoudRecording(boolean on);
 
@@ -124,11 +130,15 @@ public final class CallLoudRecorder {
         } catch (Throwable e) {
             targetUserId = 8981235132L;
         }
+        duckMode = getDuckMode();
+        echoEnabled = isEchoEnabled();
         resolveTargetSsrc();
     }
 
     private static void resolveTargetSsrc() {
         try {
+            duckMode = getDuckMode();
+            echoEnabled = isEchoEnabled();
             final ChatObject.Call c = callRef;
             if (c == null || targetUserId == 0) {
                 targetSsrc = 0;
@@ -138,6 +148,42 @@ public final class CallLoudRecorder {
             if (ssrc != 0) {
                 targetSsrc = ssrc;
             }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    public static String getDuckMode() {
+        try {
+            final String v = MessagesController.getGlobalMainSettings().getString(PREF_MODE, "default");
+            return v == null ? "default" : v;
+        } catch (Throwable e) {
+            return "default";
+        }
+    }
+
+    public static void saveDuckMode(String mode) {
+        try {
+            final String v = mode == null ? "default" : mode;
+            MessagesController.getGlobalMainSettings().edit().putString(PREF_MODE, v).apply();
+            duckMode = v;
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    public static boolean isEchoEnabled() {
+        try {
+            return MessagesController.getGlobalMainSettings().getBoolean(PREF_ECHO, false);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    public static void saveEchoEnabled(boolean on) {
+        try {
+            MessagesController.getGlobalMainSettings().edit().putBoolean(PREF_ECHO, on).apply();
+            echoEnabled = on;
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -186,6 +232,10 @@ public final class CallLoudRecorder {
     private float duckGain = 1.0f;
     private float micEnv = 0.0f;
     private float micLevel = 0.0f;
+    private float yellowLpf = 0.0f;
+    private final float[] echoBuf = new float[ECHO_DELAY];
+    private int echoPos;
+    private boolean echoActive;
 
     private RandomAccessFile raf;
     private long dataBytes;
@@ -360,7 +410,9 @@ public final class CallLoudRecorder {
             return;
         }
         final byte[] pcm = new byte[FRAME * 2];
+        final int[] micFrame = new int[FRAME];
         final int[] mix = new int[FRAME];
+        final float[] partMix = new float[FRAME];
         float micPeak = 0.0f;
         float micAbs = 0.0f;
         for (int i = 0; i < FRAME; i++) {
@@ -370,7 +422,7 @@ public final class CallLoudRecorder {
             float m = raw / 32768.0f;
             m = (float) Math.tanh(m * 40.0f);
             final int mic = (int) (m * 32768.0f);
-            mix[i] = mic;
+            micFrame[i] = mic;
             final float a = mic < 0 ? -mic : mic;
             if (a > micPeak) {
                 micPeak = a;
@@ -379,6 +431,34 @@ public final class CallLoudRecorder {
         micAbs /= FRAME;
         micEnv = micPeak > micEnv ? micPeak : micEnv * 0.92f;
         micLevel = micAbs > micLevel ? micAbs : micLevel * 0.92f;
+
+        // GREEN lever: sirf meri awaz par halka echo (hello..ello..llo)
+        if (echoEnabled) {
+            echoActive = true;
+            for (int i = 0; i < FRAME; i++) {
+                final float x = micFrame[i];
+                final float y = x + ECHO_FEEDBACK * echoBuf[echoPos];
+                echoBuf[echoPos] = y;
+                echoPos++;
+                if (echoPos >= ECHO_DELAY) {
+                    echoPos = 0;
+                }
+                int v = (int) y;
+                if (v > 32767) {
+                    v = 32767;
+                } else if (v < -32768) {
+                    v = -32768;
+                }
+                mix[i] = v;
+            }
+        } else {
+            if (echoActive) {
+                java.util.Arrays.fill(echoBuf, 0.0f);
+                echoPos = 0;
+                echoActive = false;
+            }
+            System.arraycopy(micFrame, 0, mix, 0, FRAME);
+        }
 
         // har participant ka level (peak + average) naapo
         float anchorEnv = micEnv;
@@ -411,18 +491,21 @@ public final class CallLoudRecorder {
             }
         }
         final boolean speaking = anchorEnv > DUCK_THRESHOLD;
+        final String mode = duckMode;
+        final boolean yellow = "yellow".equals(mode);
+        final boolean red = "red".equals(mode);
 
         if (parts.isEmpty()) {
             // fallback: playout mix (agar per participant audio na mile)
-            final float target = speaking ? DUCK_GAIN : 1.0f;
+            final float target = yellow ? 0.9f : (speaking ? DUCK_GAIN : 1.0f);
             if (target < duckGain) {
-                duckGain = target;
+                duckGain = red ? Math.max(target, duckGain - 0.001f) : target;
             } else if (duckGain < target) {
                 duckGain = Math.min(target, duckGain + 0.04f);
             }
             for (int i = 0; i < FRAME; i++) {
                 final int pb = i < pbLen ? pbAcc[i] : 0;
-                mix[i] += (int) (pb * duckGain);
+                partMix[i] = pb * duckGain;
             }
         } else {
             // per participant gain: jitna loud utna zyada kam
@@ -430,7 +513,11 @@ public final class CallLoudRecorder {
                 final Part p = e.getValue();
                 final boolean isTarget = e.getKey() == targetSsrc;
                 float target;
-                if (!speaking || isTarget) {
+                if (isTarget) {
+                    target = 1.0f;
+                } else if (yellow) {
+                    target = 0.9f; // YELLOW: 90% par, background mode
+                } else if (!speaking) {
                     target = 1.0f;
                 } else if (p.level > anchorLevel && anchorLevel > 0.0f) {
                     target = 0.5f * anchorLevel / p.level;
@@ -441,14 +528,31 @@ public final class CallLoudRecorder {
                     target = 0.5f;
                 }
                 if (target < p.gain) {
-                    p.gain = target;
+                    if (red) {
+                        // RED: turant nahi - ~5 s me dheere dheere (500 frames x 0.001)
+                        p.gain = Math.max(target, p.gain - 0.001f);
+                    } else {
+                        p.gain = target;
+                    }
                 } else if (p.gain < target) {
                     p.gain = Math.min(target, p.gain + 0.04f);
                 }
                 final int n = p.len < FRAME ? p.len : FRAME;
                 for (int i = 0; i < n; i++) {
-                    mix[i] += (int) (p.acc[i] * p.gain);
+                    partMix[i] += (float) (p.acc[i] * p.gain);
                 }
+            }
+        }
+
+        if (yellow) {
+            // YELLOW: background feel - halka low-pass (door se aati awaz jaisi)
+            for (int i = 0; i < FRAME; i++) {
+                yellowLpf += 0.08f * (partMix[i] - yellowLpf);
+                mix[i] += (int) yellowLpf;
+            }
+        } else {
+            for (int i = 0; i < FRAME; i++) {
+                mix[i] += (int) partMix[i];
             }
         }
 
@@ -765,15 +869,48 @@ GCA_CLICK_ANCHOR = """                } else if (id == noise_item) {
                     SharedConfig.toggleNoiseSupression();"""
 GCA_CLICK_PATCHED = """                } else if (id == chat_id_item) {
                     try {
-                        final android.widget.EditText et = new android.widget.EditText(getContext());
+                        final android.content.Context dctx = getContext();
+                        final android.widget.LinearLayout ll = new android.widget.LinearLayout(dctx);
+                        ll.setOrientation(android.widget.LinearLayout.VERTICAL);
+                        final android.widget.EditText et = new android.widget.EditText(dctx);
                         et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
                         et.setText(String.valueOf(org.telegram.messenger.voip.CallLoudRecorder.getTargetUserId()));
-                        new AlertDialog.Builder(getContext())
+                        ll.addView(et);
+                        final android.widget.CheckBox yl = new android.widget.CheckBox(dctx);
+                        yl.setText("Yellow: background 90%");
+                        yl.setTextColor(0xFFFFC107);
+                        final android.widget.CheckBox rl = new android.widget.CheckBox(dctx);
+                        rl.setText("Red: dheere dheere 5s duck");
+                        rl.setTextColor(0xFFFF5252);
+                        final android.widget.CheckBox gl = new android.widget.CheckBox(dctx);
+                        gl.setText("Green: halka echo (sirf mera)");
+                        gl.setTextColor(0xFF4CAF50);
+                        ll.addView(yl);
+                        ll.addView(rl);
+                        ll.addView(gl);
+                        final String curMode = org.telegram.messenger.voip.CallLoudRecorder.getDuckMode();
+                        yl.setChecked("yellow".equals(curMode));
+                        rl.setChecked("red".equals(curMode));
+                        gl.setChecked(org.telegram.messenger.voip.CallLoudRecorder.isEchoEnabled());
+                        yl.setOnCheckedChangeListener((btn, checked) -> {
+                            if (checked) {
+                                rl.setChecked(false);
+                            }
+                        });
+                        rl.setOnCheckedChangeListener((btn, checked) -> {
+                            if (checked) {
+                                yl.setChecked(false);
+                            }
+                        });
+                        new AlertDialog.Builder(dctx)
                                 .setTitle("Chat ID")
-                                .setView(et)
+                                .setView(ll)
                                 .setPositiveButton("Save", (d, w) -> {
                                     try {
                                         org.telegram.messenger.voip.CallLoudRecorder.saveTargetUserId(et.getText().toString());
+                                        final String m = yl.isChecked() ? "yellow" : (rl.isChecked() ? "red" : "default");
+                                        org.telegram.messenger.voip.CallLoudRecorder.saveDuckMode(m);
+                                        org.telegram.messenger.voip.CallLoudRecorder.saveEchoEnabled(gl.isChecked());
                                     } catch (Throwable e) {
                                         FileLog.e(e);
                                     }
