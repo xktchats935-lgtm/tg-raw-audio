@@ -80,7 +80,7 @@ jobs:
           fi
           echo "--- verify ---"
           git diff --stat
-          grep -qF "applyLoudnessSaturation(buffer->channels()[0]" tgcalls/group/GroupAudioCapturePostProcessor.cpp
+          grep -qF "applyLoudnessSaturation(samples.data()" tgcalls/group/GroupAudioCapturePostProcessor.cpp
           grep -qF "kDrive = 40.0f" tgcalls/group/GroupAudioCapturePostProcessor.cpp
           grep -qF "void applyLoudnessSaturation(float *samples, int numSamples);" tgcalls/group/GroupAudioCapturePostProcessor.h
           grep -qF "apmConfig.gain_controller2.enabled = false;" tgcalls/group/GroupInstanceCustomImpl.cpp

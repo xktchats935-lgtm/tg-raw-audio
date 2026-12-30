@@ -1,18 +1,18 @@
 diff --git a/tgcalls/group/GroupAudioCapturePostProcessor.cpp b/tgcalls/group/GroupAudioCapturePostProcessor.cpp
-index 04fa085..bfcb80a 100644
+index 212e404..f6bf0e6 100644
 --- a/tgcalls/group/GroupAudioCapturePostProcessor.cpp
 +++ b/tgcalls/group/GroupAudioCapturePostProcessor.cpp
-@@ -161,6 +161,9 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
+@@ -158,6 +158,9 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
          }
      }
  
 +    // RAW_AUDIO_LOUD: encoder se pehle maximum loudness - memoryless soft saturation
-+    applyLoudnessSaturation(buffer->channels()[0], (int)buffer->num_frames());
++    applyLoudnessSaturation(samples.data(), (int) samples.size());
 +
      if (_externalAudioSamplesMutex && _externalAudioSamples) {
          _externalAudioSamplesMutex->Lock();
          if (!_externalAudioSamples->empty()) {
-@@ -186,6 +189,54 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
+@@ -179,6 +182,54 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
      }
  }
  
@@ -68,10 +68,10 @@ index 04fa085..bfcb80a 100644
      return "CustomPostProcessing";
  }
 diff --git a/tgcalls/group/GroupAudioCapturePostProcessor.h b/tgcalls/group/GroupAudioCapturePostProcessor.h
-index dee9c39..b40a0b0 100644
+index ff14e16..dc883c3 100644
 --- a/tgcalls/group/GroupAudioCapturePostProcessor.h
 +++ b/tgcalls/group/GroupAudioCapturePostProcessor.h
-@@ -70,6 +70,10 @@ private:
+@@ -72,6 +72,10 @@ private:
      std::string ToString() const override;
      void SetRuntimeSetting(webrtc::AudioProcessing::RuntimeSetting setting) override;
  
@@ -82,8 +82,8 @@ index dee9c39..b40a0b0 100644
      std::function<void(GroupLevelValue const &)> _updated;
      std::shared_ptr<NoiseSuppressionConfiguration> _noiseSuppressionConfiguration;
  
-@@ -79,6 +83,12 @@ private:
-     std::vector<float> _frameSamples;
+@@ -82,6 +86,12 @@ private:
+     webrtc::PushResampler<float> _outputResampler;
      int32_t _peakCount = 0;
      float _peak = 0;
 +
@@ -96,10 +96,10 @@ index dee9c39..b40a0b0 100644
  
      std::vector<float> *_externalAudioSamples = nullptr;
 diff --git a/tgcalls/group/GroupInstanceCustomImpl.cpp b/tgcalls/group/GroupInstanceCustomImpl.cpp
-index f179ff7..c52e776 100644
+index 29d1c7e..7bdb3b7 100644
 --- a/tgcalls/group/GroupInstanceCustomImpl.cpp
 +++ b/tgcalls/group/GroupInstanceCustomImpl.cpp
-@@ -1326,7 +1326,21 @@ public:
+@@ -1224,7 +1224,21 @@ public:
  
              builder.SetEchoDetector(webrtc::make_ref_counted<CustomEchoDetector>());
  

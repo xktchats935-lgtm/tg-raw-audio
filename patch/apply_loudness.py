@@ -34,7 +34,7 @@ H_PATCHED_2 = H_ANCHOR_2 + """
 
 C_ANCHOR_1 = "    if (_externalAudioSamplesMutex && _externalAudioSamples) {"
 C_PATCHED_1 = """    // RAW_AUDIO_LOUD: encoder se pehle maximum loudness - memoryless soft saturation
-    applyLoudnessSaturation(buffer->channels()[0], (int)buffer->num_frames());
+    applyLoudnessSaturation(samples.data(), (int) samples.size());
 
 """ + C_ANCHOR_1
 
