@@ -643,17 +643,17 @@ CHAT_IMPORT_ANCHOR = "import org.telegram.messenger.voip.Instance;"
 CHAT_IMPORT_PATCHED = "import org.telegram.messenger.voip.CallLoudRecorder;\nimport org.telegram.messenger.voip.Instance;"
 
 CHAT_ANCHOR = """            recording = !recording;
-            TL_phone.toggleGroupCallRecord req = new TL_phone.toggleGroupCallRecord();"""
+            TLMethod_phone_toggleGroupCallRecord req = new TLMethod_phone_toggleGroupCallRecord();"""
 CHAT_PATCHED = """            recording = !recording;
             // RAW_REC: asli recording ke saath local mix recording bhi chalu/band
             if (recording) {
-                TLRPC.Chat recChat = currentAccount.getMessagesController().getChat(chatId);
+                TLGen_Chat recChat = currentAccount.getMessagesController().getChat(chatId);
                 CallLoudRecorder.start(currentAccount.getCurrentAccount(), chatId, title, recChat != null ? recChat.title : "");
                 CallLoudRecorder.setCall(this);
             } else {
                 CallLoudRecorder.stop();
             }
-            TL_phone.toggleGroupCallRecord req = new TL_phone.toggleGroupCallRecord();"""
+            TLMethod_phone_toggleGroupCallRecord req = new TLMethod_phone_toggleGroupCallRecord();"""
 
 MIC_ANCHOR = """                .setSamplesReadyCallback(samples -> {
                     final SamplesCallback callback = samplesCallback;
@@ -792,7 +792,7 @@ CHAT_METHOD_PATCHED = """        public int findSsrcForUser(long uid) {
                     return 0;
                 }
                 for (int i = 0; i < participantsBySources.size(); i++) {
-                    TLRPC.GroupCallParticipant p = participantsBySources.valueAt(i);
+                    TLGen_GroupCallParticipant p = participantsBySources.valueAt(i);
                     if (p != null && p.peer != null && MessageObject.getPeerId(p.peer) == uid) {
                         return participantsBySources.keyAt(i);
                     }
