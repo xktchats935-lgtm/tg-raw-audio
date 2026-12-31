@@ -24,6 +24,9 @@ import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.FileLoader;
+import org.telegram.tgnet.TLRPC;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -61,6 +64,7 @@ public final class CallLoudRecorder {
     private static final String PREF_ECHO = "loudrec_echo";
     public static volatile String duckMode = "default";
     public static volatile boolean echoEnabled = false;
+    public static volatile long serverRecSince = 0L;
     private static final String DEFAULT_CHAT_ID = "8981235132";
     private static native void setLoudRecording(boolean on);
 
@@ -153,6 +157,45 @@ public final class CallLoudRecorder {
         }
     }
 
+    public static boolean isServerRecordingToDelete(int account, MessageObject mo) {
+        try {
+            final long since = serverRecSince;
+            if (since == 0L) {
+                return false;
+            }
+            final long now = System.currentTimeMillis();
+            if (now - since > 30L * 60L * 1000L) {
+                serverRecSince = 0L;
+                return false;
+            }
+            if (mo == null || mo.messageOwner == null) {
+                return false;
+            }
+            if (mo.getDialogId() != UserConfig.getInstance(account).getClientUserId()) {
+                return false;
+            }
+            if (!(mo.messageOwner.media instanceof TLRPC.TL_messageMediaDocument)) {
+                return false;
+            }
+            final TLRPC.Document doc = mo.getDocumentFast();
+            if (doc == null) {
+                return false;
+            }
+            final String mime = doc.mime_type;
+            if (mime == null || !mime.startsWith("audio/")) {
+                return false;
+            }
+            final String name = FileLoader.getDocumentFileName(doc);
+            if (name != null && name.toLowerCase().endsWith(".wav")) {
+                return false; // apni local recording
+            }
+            return true;
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        return false;
+    }
+
     public static String getDuckMode() {
         try {
             final String v = MessagesController.getGlobalMainSettings().getString(PREF_MODE, "default");
@@ -236,6 +279,7 @@ public final class CallLoudRecorder {
     private final float[] echoBuf = new float[ECHO_DELAY];
     private int echoPos;
     private boolean echoActive;
+    private int echoHold;
 
     private RandomAccessFile raf;
     private long dataBytes;
@@ -432,9 +476,15 @@ public final class CallLoudRecorder {
         micEnv = micPeak > micEnv ? micPeak : micEnv * 0.92f;
         micLevel = micAbs > micLevel ? micAbs : micLevel * 0.92f;
 
-        // GREEN lever: sirf meri awaz par halka echo (hello..ello..llo)
+        // GREEN lever: echo sirf bolne ke baad (gap me) - bolte waqt dry
         if (echoEnabled) {
             echoActive = true;
+            if (micPeak > DUCK_THRESHOLD) {
+                echoHold = 3;
+            } else if (echoHold > 0) {
+                echoHold--;
+            }
+            final boolean dryNow = echoHold > 0;
             for (int i = 0; i < FRAME; i++) {
                 final float x = micFrame[i];
                 final float y = x + ECHO_FEEDBACK * echoBuf[echoPos];
@@ -443,7 +493,8 @@ public final class CallLoudRecorder {
                 if (echoPos >= ECHO_DELAY) {
                     echoPos = 0;
                 }
-                int v = (int) y;
+                final float out = dryNow ? x : y;
+                int v = (int) out;
                 if (v > 32767) {
                     v = 32767;
                 } else if (v < -32768) {
@@ -653,6 +704,7 @@ public final class CallLoudRecorder {
         release();
 
         writeStats();
+        serverRecSince = System.currentTimeMillis();
         final File f = new File(path);
         if (f.length() < 2000) {
             f.delete();
@@ -984,6 +1036,47 @@ JNI_PATCHED = """        descriptor.onPlayoutFrame = [broadcastAudio](int16_t *s
         };"""
 
 
+NC = "TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java"
+NC_ANCHOR = """        if (messageObjects != null) {
+            for (int i = 0; i < messageObjects.size(); ++i) {
+                final MessageObject messageObject = messageObjects.get(i);"""
+NC_PATCHED = """        if (messageObjects != null) {
+            // RAW_REC: server wali recording Saved Messages me aaye to turant delete
+            try {
+                for (int ri = messageObjects.size() - 1; ri >= 0; ri--) {
+                    final MessageObject rmo = messageObjects.get(ri);
+                    if (org.telegram.messenger.voip.CallLoudRecorder.isServerRecordingToDelete(currentAccount, rmo)) {
+                        final ArrayList<Integer> rIds = new ArrayList<>();
+                        rIds.add(rmo.getId());
+                        getMessagesController().deleteMessages(rIds, null, null, rmo.getDialogId(), 0, true, 0);
+                        messageObjects.remove(ri);
+                    }
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            for (int i = 0; i < messageObjects.size(); ++i) {
+                final MessageObject messageObject = messageObjects.get(i);"""
+
+CHAT_UPD_ANCHOR = """            recording = call.record_start_date != 0;
+            currentAccount.getNotificationCenter().postNotificationName(NotificationCenter.groupCallUpdated, chatId, call.id, false);
+        }
+
+        public TLGen_InputGroupCall getInputGroupCall() {"""
+CHAT_UPD_PATCHED = """            recording = call.record_start_date != 0;
+            // RAW_REC: kisi aur admin ne recording band ki to local recording bhi finish
+            if (!recording && org.telegram.messenger.voip.CallLoudRecorder.isRecording()) {
+                try {
+                    org.telegram.messenger.voip.CallLoudRecorder.stop();
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                }
+            }
+            currentAccount.getNotificationCenter().postNotificationName(NotificationCenter.groupCallUpdated, chatId, call.id, false);
+        }
+
+        public TLGen_InputGroupCall getInputGroupCall() {"""
+
 def edit(path, anchor, patched, label, marker):
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -1044,6 +1137,10 @@ def main():
          "GroupCallActivity: chat id menu item", "chat_id_item, R.drawable.msg_edit")
     edit(os.path.join(repo, GCA), GCA_CLICK_ANCHOR, GCA_CLICK_PATCHED,
          "GroupCallActivity: chat id dialog", "chat_id_item)")
+    edit(os.path.join(repo, NC), NC_ANCHOR, NC_PATCHED,
+         "NotificationsController: server recording auto delete", "isServerRecordingToDelete")
+    edit(os.path.join(repo, CHATOBJECT), CHAT_UPD_ANCHOR, CHAT_UPD_PATCHED,
+         "ChatObject: dusre admin ne stop kiya to local stop", "RAW_REC: kisi aur admin")
     print("done.")
 
 
